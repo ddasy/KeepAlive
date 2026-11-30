@@ -4,7 +4,7 @@ extension Store {
     // Codex 没有公开 usage 查询接口：有本地 reset 就按 reset 续窗；没有时间时，
     // 首次观察开始计时，连续 5 小时后发送一次 Reply OK 激活，随后等待新的 rollout 快照。
     func maybeActCodex() {
-        guard codexAutoEnabled, !paused, !busyFiring, !acting, !codexActing, !crossRefreshing else { return }
+        guard codexAutoEnabled, !paused, !anyKeepaliveActing, !crossRefreshing else { return }
         // 周限剩余 0 → 本周不再触发 5h 保活，等越过周重置时刻自动恢复
         if codexWeeklyBlocked {
             if weeklyBlockLoggedAt == nil || Date().timeIntervalSince(weeklyBlockLoggedAt!) >= 3600 {
@@ -36,14 +36,14 @@ extension Store {
             }
             ready = current.timeIntervalSince(codexNoSnapshotSince!) >= codexFallbackSec
         }
-        guard ready, !crossYieldsPriority(claude: false), crossAllowsFire(claude: false) else { return }
+        guard ready, !crossYieldsPriority(.codex), crossAllowsFire(.codex) else { return }
         if let attempt = codexLastAttempt, current.timeIntervalSince(attempt) < codexRetryIntervalSec { return }
         if let fire = codexLastFire, current.timeIntervalSince(fire) < codexMinRefireSec { return }
         Task { await fireCodex() }
     }
 
     func fireCodex() async {
-        guard codexAutoEnabled, !paused, !codexActing, !acting, !busyFiring else { return }
+        guard codexAutoEnabled, !paused, !anyKeepaliveActing else { return }
         codexActing = true
         defer { codexActing = false }
         if crossActive {
@@ -51,8 +51,8 @@ extension Store {
             await refresh()
             if !codexWindowClosed, let end = codexPrimaryReset, end > Date() { return }
         }
-        guard codexAutoEnabled, !paused, !codexWeeklyBlocked, !crossYieldsPriority(claude: false),
-              crossAllowsFire(claude: false) else { return }
+        guard codexAutoEnabled, !paused, !codexWeeklyBlocked, !crossYieldsPriority(.codex),
+              crossAllowsFire(.codex) else { return }
         let attempt = Date()
         codexLastAttempt = attempt
         preferences.set(attempt.timeIntervalSince1970, forKey: "codexLastAttempt")

@@ -57,6 +57,28 @@ final class Store: ObservableObject {
     @Published var codexLastFireFailed = false
     @Published var codexLastFireResult: String = "" { didSet { codexLastFireResultReset = nil } }
     @Published var codexLastFireResultReset: Date?
+    // Antigravity 额度（只显示，不参与保活、排序和菜单栏倒计时）。本机没有 agy 时整块隐藏。
+    @Published var antigravityAvailable = false
+    @Published var antigravityQuotas: [AntigravityQuota] = []
+    @Published var antigravityQueriedAt: Date?     // 上次成功查询的时刻
+    @Published var antigravityError: String?
+    @Published var antigravityQuerying = false
+    var lastAntigravityPoll: Date?
+    var antigravityQueryTask: Task<Bool, Never>?
+    let antigravityPollIntervalSec: TimeInterval = 600      // 只显示额度时的后台查询间隔
+    let antigravityKeepalivePollSec: TimeInterval = 300     // 开启保活时的后台查询间隔
+    // Antigravity 保活（只维护 Gemini 组的 5h 窗口）
+    @Published var antigravityLastFire: Date?
+    @Published var antigravityLastFireFailed = false
+    @Published var antigravityLastFireResult: String = "" { didSet { antigravityLastFireResultReset = nil } }
+    @Published var antigravityLastFireResultReset: Date?
+    var antigravityLastAttempt: Date?
+    var antigravityActing = false
+    var antigravityWeeklyBlockLoggedAt: Date?
+    // 交叉保活锚点：最近确认的 Gemini 组 5h 窗口结束时刻，nil 快照不抹掉。
+    var antigravityCrossWindowEnd: Date?
+    let antigravityBufferSec: TimeInterval = 90
+    let antigravityRetryIntervalSec: TimeInterval = 180
     @Published var claudeLoginExpiresAt: Date?
     var lastLoginExpiryCheck: Date?
     var checkingLoginExpiry = false
@@ -74,6 +96,10 @@ final class Store: ObservableObject {
     }
     @Published var codexAutoEnabled: Bool {
         didSet { preferences.set(codexAutoEnabled, forKey: "codexAutoEnabled") }
+    }
+    // 新功能默认关闭：开启后才会用 agy 发保活请求。
+    @Published var antigravityAutoEnabled: Bool {
+        didSet { preferences.set(antigravityAutoEnabled, forKey: "antigravityAutoEnabled") }
     }
     @Published var crossKeepaliveEnabled: Bool {
         didSet { preferences.set(crossKeepaliveEnabled, forKey: "crossKeepaliveEnabled") }
@@ -128,8 +154,21 @@ final class Store: ObservableObject {
     }
 
     @Published var popupOpen = false                              // 主弹窗是否正开着（悬停快照据此避让，见 HoverSnapshot）
-    @Published var codexFirst: Bool {
-        didSet { preferences.set(codexFirst, forKey: "codexFirst") }
+    // 手动显示顺序（三款 AI）。旧版只存 codexFirst，init 里迁移。
+    @Published var aiOrder: [AIKind] {
+        didSet { preferences.set(aiOrder.map(\.rawValue), forKey: "aiOrder") }
+    }
+    // 兼容旧接口：Codex 是否排在 Claude 之前；写入时只交换这两款的位置。
+    var codexFirst: Bool {
+        get { Self.codexBeforeClaude(aiOrder) }
+        set {
+            guard newValue != codexFirst,
+                  let c = aiOrder.firstIndex(of: .claude), let x = aiOrder.firstIndex(of: .codex) else { return }
+            aiOrder.swapAt(c, x)
+        }
+    }
+    nonisolated static func codexBeforeClaude(_ order: [AIKind]) -> Bool {
+        (order.firstIndex(of: .codex) ?? 1) < (order.firstIndex(of: .claude) ?? 0)
     }
     @Published var automaticSorting: Bool {
         didSet {
@@ -137,11 +176,12 @@ final class Store: ObservableObject {
             clearTemporaryOrder()   // 切换排序方式时丢弃临时顺序
         }
     }
-    // 自动排序下在弹窗点标题临时调整的顺序（不改 codexFirst）；到 temporaryOrderUntil 即恢复自动排序。
+    // 自动排序下在弹窗点标题临时调整的顺序（不改 aiOrder）；到 temporaryOrderUntil 即恢复自动排序。
     // temporaryOrderUntil 为 nil：设置时没有未来窗口，由 expireTemporaryOrderIfNeeded 等首个新窗口出现再定。
-    @Published var temporaryCodexFirst: Bool? {
-        didSet { storeOptional(temporaryCodexFirst, forKey: "temporaryCodexFirst") }
+    @Published var temporaryOrder: [AIKind]? {
+        didSet { storeOptional(temporaryOrder?.map(\.rawValue), forKey: "temporaryOrder") }
     }
+    var temporaryCodexFirst: Bool? { temporaryOrder.map(Self.codexBeforeClaude) }
     @Published var temporaryOrderUntil: Date? {
         didSet { storeOptional(temporaryOrderUntil?.timeIntervalSince1970, forKey: "temporaryOrderUntil") }
     }
@@ -215,9 +255,15 @@ final class Store: ObservableObject {
     init(preferences: UserDefaults = .standard, monitoring: Bool = true) {
         self.preferences = preferences
         self.monitoringEnabled = monitoring
-        self.codexFirst = preferences.bool(forKey: "codexFirst")
+        let legacyCodexFirst = preferences.bool(forKey: "codexFirst")
+        self.aiOrder = AIKind.normalizedOrder(preferences.stringArray(forKey: "aiOrder"))
+            ?? (legacyCodexFirst ? [.codex, .claude, .antigravity] : AIKind.allCases)
         self.automaticSorting = preferences.bool(forKey: "automaticSorting")
-        self.temporaryCodexFirst = preferences.object(forKey: "temporaryCodexFirst") as? Bool
+        if let saved = AIKind.normalizedOrder(preferences.stringArray(forKey: "temporaryOrder")) {
+            self.temporaryOrder = saved
+        } else if let legacy = preferences.object(forKey: "temporaryCodexFirst") as? Bool {
+            self.temporaryOrder = legacy ? [.codex, .claude, .antigravity] : AIKind.allCases
+        }
         if let t = preferences.object(forKey: "temporaryOrderUntil") as? Double {
             self.temporaryOrderUntil = Date(timeIntervalSince1970: t)
         }
@@ -225,6 +271,7 @@ final class Store: ObservableObject {
         let legacyAuto = (preferences.object(forKey: "autoEnabled") as? Bool) ?? true
         self.claudeAutoEnabled = (preferences.object(forKey: "claudeAutoEnabled") as? Bool) ?? legacyAuto
         self.codexAutoEnabled = (preferences.object(forKey: "codexAutoEnabled") as? Bool) ?? legacyAuto
+        self.antigravityAutoEnabled = preferences.bool(forKey: "antigravityAutoEnabled")
         self.crossKeepaliveEnabled = preferences.bool(forKey: "crossKeepaliveEnabled")
         self.crossCentered = preferences.bool(forKey: "crossCentered")
         self.crossIntervalMinutes = CrossKeepalivePolicy.minutes(
@@ -235,8 +282,10 @@ final class Store: ObservableObject {
         self.paused = preferences.bool(forKey: "paused")   // 默认 false
         self.autoQueryOnOpen = (preferences.object(forKey: "autoQueryOnOpen") as? Bool) ?? true
         // 缺少配置才恢复原始的全部显示布局；已保存的空数组代表全部隐藏。
-        self.visibleMenuControls = preferences.stringArray(forKey: "visibleMenuControls")
-            ?? MenuControl.allCases.map(\.rawValue)
+        self.visibleMenuControls = MenuControl.restoredVisible(
+            saved: preferences.stringArray(forKey: "visibleMenuControls"),
+            known: preferences.stringArray(forKey: "knownMenuControls"))
+        preferences.set(MenuControl.allCases.map(\.rawValue), forKey: "knownMenuControls")
         self.menuBarFillOpacity = Self.normalizedOpacity(
             (preferences.object(forKey: "menuBarFillOpacity") as? Double) ?? 1, fallback: 1)
         self.menuBarTrackOpacity = Self.normalizedOpacity(
@@ -255,6 +304,15 @@ final class Store: ObservableObject {
         if let t = preferences.object(forKey: "codexLastAttempt") as? Double {
             self.codexLastAttempt = Date(timeIntervalSince1970: t)
         }
+        if let t = preferences.object(forKey: "antigravityLastFire") as? Double {
+            self.antigravityLastFire = Date(timeIntervalSince1970: t)
+        }
+        if let t = preferences.object(forKey: "antigravityLastAttempt") as? Double {
+            self.antigravityLastAttempt = Date(timeIntervalSince1970: t)
+        }
+        if let t = preferences.object(forKey: "antigravityCrossWindowEnd") as? Double {
+            self.antigravityCrossWindowEnd = Date(timeIntervalSince1970: t)
+        }
         if let t = preferences.object(forKey: "codexNoSnapshotSince") as? Double {
             self.codexNoSnapshotSince = Date(timeIntervalSince1970: t)
         }
@@ -262,7 +320,7 @@ final class Store: ObservableObject {
         refreshLoginExpiryIfNeeded()
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
         let needsBootstrap = windowEnd == nil
-        log("APP start (claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) paused=\(paused) restoredWindowEnd=\(fmt(windowEnd))) — \(needsBootstrap ? "无窗口时间，立即拉取" : "5 分钟后首次拉取")")
+        log("APP start (claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) antigravityAuto=\(antigravityAutoEnabled) paused=\(paused) restoredWindowEnd=\(fmt(windowEnd))) — \(needsBootstrap ? "无窗口时间，立即拉取" : "5 分钟后首次拉取")")
         Task {
             // 有持久化时间时延续原来的 5 分钟启动缓冲；没有时间（菜单栏会显示“–”）则立即恢复状态。
             if !needsBootstrap {

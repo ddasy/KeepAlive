@@ -94,9 +94,13 @@ enum MenuBarCountdown {
 extension Store {
     // 时钟始终显示；倒计时隐藏或暂停不影响时钟。
     var menuBarImage: NSImage? {
-        let codex = displayedCodexFirst
-        return MenuBarCountdown.label(icon: codex ? MenuBarArtwork.codex : MenuBarArtwork.clawd,
-                                      iconKey: codex ? "codex" : "clawd",
+        let icon: NSImage?, iconKey: String
+        switch displayedFirst {
+        case .claude: icon = MenuBarArtwork.clawd; iconKey = "clawd"
+        case .codex: icon = MenuBarArtwork.codex; iconKey = "codex"
+        case .antigravity: icon = MenuBarArtwork.antigravity; iconKey = "antigravity"
+        }
+        return MenuBarCountdown.label(icon: icon, iconKey: iconKey,
                                       title: menuTitle, clock: localHM(clockNow),
                                       timeZoneLabel: DisplayTimeZone.label(timeZoneSelection), percent: menuUsagePercent,
                                       fillOpacity: menuBarFillOpacity, trackOpacity: menuBarTrackOpacity)

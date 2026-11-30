@@ -2,57 +2,68 @@ import SwiftUI
 
 // MARK: - 弹窗界面
 // 弹窗被拆成两块，方便悬停快照直接复用上半部分：
-//   · UsageSections —— Claude / Codex 用量；主弹窗可排序，悬停快照只展示。
+//   · UsageSections —— Claude / Codex / Antigravity 用量；主弹窗可排序，悬停快照只展示。
 //   · ControlSections —— 开关、按钮、上次保活结果等“操作与诊断”。
 // 主弹窗 = UsageSections + ControlSections；悬停快照 = UsageSections（见 SnapshotView）。
 // 两者共用同一份渲染代码，改一处两边同步，绝不会出现“快照和弹窗对不上”。
 struct UsageSections: View {
     @EnvironmentObject var s: Store
     var allowsReordering = false
-    @State private var selectedCodex: Bool?
+    @State private var selectedKind: AIKind?
 
     var body: some View {
+        let order = s.displayedOrder
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(s.displayedCodexFirst ? [true, false] : [false, true], id: \.self) { codex in
-                if codex != s.displayedCodexFirst { Divider() }
+            ForEach(order) { kind in
+                if kind != order.first { Divider() }
                 VStack(alignment: .leading, spacing: 12) {
-                    sectionHeader(codex: codex)
-                    loginExpiryReminder(codex: codex)
-                    if codex {
+                    sectionHeader(kind, order: order)
+                    loginExpiryReminder(kind)
+                    switch kind {
+                    case .codex:
                         codexRow("5 小时", s.codexPrimaryUsed, s.codexPrimaryReset, withDate: false, closed: s.codexWindowClosed)
                         codexRow("周限", s.codexWeeklyUsed, s.codexWeeklyReset, withDate: true)
-                    } else {
+                    case .claude:
                         usageRow("5小时", s.fivePct, s.fiveReset)
                         usageRow("周限", s.sevenPct, s.sevenReset, weekly: true)
                         if s.opusPct != nil { usageRow("周 · Opus", s.opusPct, s.opusReset, weekly: true) }
                         if s.sonnetPct != nil { usageRow("周 · Sonnet", s.sonnetPct, s.sonnetReset, weekly: true) }
+                    case .antigravity:
+                        AntigravityRows()
                     }
                 }
             }
         }
-        .onDisappear { selectedCodex = nil }
-        .onChange(of: s.automaticSorting) { _ in selectedCodex = nil }
+        .onDisappear { selectedKind = nil }
+        .onChange(of: s.automaticSorting) { _ in selectedKind = nil }
     }
 
-    private func isReordering(_ codex: Bool) -> Bool {
-        allowsReordering && selectedCodex == codex
+    private func isReordering(_ kind: AIKind) -> Bool {
+        allowsReordering && selectedKind == kind
     }
 
     @ViewBuilder
-    private func loginExpiryLabel(codex: Bool) -> some View {
-        if !codex, let deadline = s.claudeLoginExpiresAt {
-            Text("登录到期 \(s.localMDHM(deadline))")
-                .font(.caption2)
-                .foregroundStyle(deadline <= s.now ? Color.red : (s.loginExpiryWarning ? Color.orange : Color.secondary))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .help("登录到期：\(s.formattedTime(deadline, format: "yyyy-MM-dd HH:mm"))")
+    private func headerDetail(_ kind: AIKind) -> some View {
+        switch kind {
+        case .claude:
+            if let deadline = s.claudeLoginExpiresAt {
+                Text("登录到期 \(s.localMDHM(deadline))")
+                    .font(.caption2)
+                    .foregroundStyle(deadline <= s.now ? Color.red : (s.loginExpiryWarning ? Color.orange : Color.secondary))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .help("登录到期：\(s.formattedTime(deadline, format: "yyyy-MM-dd HH:mm"))")
+            }
+        case .antigravity:
+            AntigravityStatusLabel()
+        case .codex:
+            EmptyView()
         }
     }
 
     @ViewBuilder
-    private func loginExpiryReminder(codex: Bool) -> some View {
-        if !codex, !isReordering(codex), let deadline = s.claudeLoginExpiresAt, s.loginExpiryWarning {
+    private func loginExpiryReminder(_ kind: AIKind) -> some View {
+        if kind == .claude, !isReordering(kind), let deadline = s.claudeLoginExpiresAt, s.loginExpiryWarning {
             Text(deadline <= s.now
                  ? "⚠︎ 登录续期截止时间已过，请在 Claude Code 执行 /login"
                  : "⚠︎ 剩余 \(Store.dhm(deadline.timeIntervalSince(s.now)))，请在到期前执行 /login")
@@ -62,13 +73,13 @@ struct UsageSections: View {
         }
     }
 
-    private func sectionHeader(codex: Bool) -> some View {
-        let title = codex ? "Codex" : "Claude"
-        let isFirst = codex == s.displayedCodexFirst
+    private func sectionHeader(_ kind: AIKind, order: [AIKind]) -> some View {
+        let title = kind.title
+        let index = order.firstIndex(of: kind) ?? 0
         return HStack(spacing: 6) {
             if allowsReordering {
                 Button {
-                    selectedCodex = selectedCodex == codex ? nil : codex
+                    selectedKind = selectedKind == kind ? nil : kind
                 } label: {
                     Text(title).font(.headline).fixedSize()
                         .contentShape(Rectangle())
@@ -82,20 +93,20 @@ struct UsageSections: View {
                 Text(title).font(.headline).fixedSize()
             }
             Spacer(minLength: 6)
-            if isReordering(codex) {
-                moveButton(title: title, up: true, enabled: !isFirst)
-                moveButton(title: title, up: false, enabled: isFirst)
+            if isReordering(kind) {
+                moveButton(kind, up: true, enabled: index > 0)
+                moveButton(kind, up: false, enabled: index < order.count - 1)
             } else {
-                loginExpiryLabel(codex: codex)
+                headerDetail(kind)
             }
         }
     }
 
-    private func moveButton(title: String, up: Bool, enabled: Bool) -> some View {
+    private func moveButton(_ kind: AIKind, up: Bool, enabled: Bool) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.16)) {
-                s.swapDisplayedOrder()
-                selectedCodex = nil
+                s.moveDisplayed(kind, up: up)
+                selectedKind = nil
             }
         } label: {
             Image(systemName: up ? "chevron.up" : "chevron.down")
@@ -105,8 +116,8 @@ struct UsageSections: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .help("将 \(title)\(up ? "上移" : "下移")")
-        .accessibilityLabel("将 \(title)\(up ? "上移" : "下移")")
+        .help("将 \(kind.title)\(up ? "上移" : "下移")")
+        .accessibilityLabel("将 \(kind.title)\(up ? "上移" : "下移")")
     }
 
     @ViewBuilder
@@ -150,6 +161,71 @@ struct UsageSections: View {
             } else {
                 Text("暂无快照").font(.caption2).foregroundStyle(.secondary)
             }
+        }
+    }
+}
+
+// Antigravity 区块内容：按组显示（Gemini / Claude），每组下是「5小时 / 周限」两行。
+// 数字与进度条都是“已用”，与 Claude/Codex 区块口径一致。标题与排序由 UsageSections 统一处理。
+struct AntigravityRows: View {
+    @EnvironmentObject var s: Store
+
+    private var groups: [String] {
+        var seen: [String] = []
+        for quota in s.antigravityQuotas where !seen.contains(quota.group) { seen.append(quota.group) }
+        return seen
+    }
+
+    var body: some View {
+        if s.antigravityQuotas.isEmpty {
+            Text(s.antigravityQuerying ? "正在查询额度…" : (s.antigravityError ?? "暂无数据"))
+                .font(.caption2).foregroundStyle(.secondary)
+        } else {
+            ForEach(groups, id: \.self) { group in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(group)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(s.antigravityQuotas.filter { $0.group == group }) { quota in
+                        row(quota)
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ quota: AntigravityQuota) -> some View {
+        let rolledOff = quota.resetsAt.map { $0 <= s.now } ?? false
+        let used = rolledOff ? 0 : (quota.usedPercent ?? 0)
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(quota.window.label).font(.subheadline).bold()
+                Spacer()
+                Text(quota.usedPercent == nil ? "—" : "\(Int(used.rounded()))%")
+                    .font(.subheadline).foregroundStyle(sevColor(used))
+            }
+            UsageBar(value: used / 100, color: sevColor(used))
+            Text(resetText(quota, rolledOff: rolledOff))
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+    }
+
+    private func resetText(_ quota: AntigravityQuota, rolledOff: Bool) -> String {
+        guard let reset = quota.resetsAt else { return "尚未开始计时" }
+        if rolledOff { return "已重置（等待下次查询）" }
+        return quota.window == .fiveHour ? s.resetInfo(reset, s.now) : s.weeklyResetInfo(reset, s.now)
+    }
+}
+
+struct AntigravityStatusLabel: View {
+    @EnvironmentObject var s: Store
+
+    var body: some View {
+        // 平时不显示（与 Codex 一致）；只有查询失败、下面显示的是旧数据时才提示。
+        if let error = s.antigravityError, !s.antigravityQuotas.isEmpty {
+            Text("查询失败")
+                .font(.caption2).foregroundStyle(.orange).lineLimit(1)
+                .help(s.antigravityQueriedAt.map { "\(error)；下方为 \(s.localHM($0)) 的数据" } ?? error)
         }
     }
 }

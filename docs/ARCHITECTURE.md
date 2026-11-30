@@ -11,7 +11,7 @@
 | `State` | ObservableObject 状态、设置恢复、生命周期与用户操作 | `Store.swift`、`Store+Lifecycle.swift` |
 | `Domain` | 接口数据结构与无副作用决策 | `UsageModels.swift`、`AutomaticOrder.swift`、`CrossKeepalivePolicy.swift` |
 | `Scheduling` | 周限拦截、交叉等待、定时推进、Claude 到期确认 | `Store+Scheduling.swift` |
-| `Providers` | Claude/Codex 凭据、用量获取与保活请求 | 按 AI 和查询/保活职责命名的 `Store+*.swift` |
+| `Providers` | Claude/Codex/Antigravity 凭据、用量获取与保活请求 | 按 AI 和查询/保活职责命名的 `Store+*.swift` |
 | `Infrastructure` | 外部进程、环境路径、诊断日志 | `Shell.swift`、`Store+Environment.swift`、`Store+Logging.swift` |
 | `Presentation` | 当前显示顺序、菜单栏倒计时、日期和用量展示辅助 | `Store+Presentation.swift`、`DisplayFormatting.swift` |
 | `Views` | 用量界面、设置控件、弹窗和快照组合 | `UsageViews.swift`、`SettingsViews.swift`、`PopoverViews.swift` |
@@ -42,6 +42,16 @@
 3. 新增设置：在 Store 声明、恢复和保存，在 `SettingsViews` 添加控件，测试默认值与重启恢复。
 4. 修改 API、凭据或保活：进入对应 `Providers` 文件；系统命令公共机制放到 `Infrastructure`。
 5. 新增 AI：现有排序输入是 Claude/Codex 两方，必须同步扩展领域策略、发布状态、调度、展示和测试，不能只新增一个视图区块。
+
+## 三款 AI 与 Antigravity
+
+- `Domain/AIKind.swift` 定义 Claude / Codex / Antigravity。显示顺序存为 `aiOrder`（旧 `codexFirst` 自动迁移；`codexFirst`、`swapDisplayedOrder` 保留为兼容接口）。
+- 自动排序 `AutomaticOrder.order` 用两两规则做稳定插入排序，两款时与原规则逐字一致。
+- 交叉保活的参与者是开启了保活的 AI（至少两款才生效）。每款以其他参与者中最新的窗口起点为参照。居中间隔 = 5 小时 ÷ 参与数（两款 150 分钟、三款 100 分钟）；阈值上限两款 145、三款 95 分钟，保存值不变，只按上限生效。同时到期时由 `CrossKeepalivePolicy.firstDue` 决定谁先开火。
+- Antigravity 额度来自 `agy -p "/usage" --output-format json`（只读，不耗额度）。显示所有组；**只有 Gemini 组参与保活**、倒计时、排序和交叉调度（`AntigravityUsage.keepaliveModel`），Claude 组只显示。
+- Antigravity 保活：先重新查询确认，再对 5h 窗口未开始或已到期的 Gemini 组运行 `agy -p "Reply OK" --model gemini-3.8-flash-low`，删除产生的会话，最后回读额度确认新窗口。子进程走 `Shell.runDisclaimedToFile`（临时目录、钥匙串责任脱钩、超时强杀）。
+- 额度查询：开启保活时每 5 分钟、否则每 10 分钟；打开弹窗距上次超过 60 秒也查；手动「刷新」立即查；暂停时不查。本机没有 `agy` 时 Antigravity 整体隐藏。
+- reset_time 为 1970 纪元表示窗口尚未开始计时。
 
 ## 构建与测试
 

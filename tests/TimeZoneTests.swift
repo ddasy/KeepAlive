@@ -26,11 +26,11 @@ extension TestSuite {
         s.lastFireResultReset = date
         s.codexLastFireResult = "Codex 激活成功"
         s.codexLastFireResultReset = date
-        check(s.fireResultText(codex: false).contains("11-14 00:00:00"), "success record uses UTC+8")
+        check(s.fireResultText(.claude).contains("11-14 00:00:00"), "success record uses UTC+8")
         s.timeZoneSelection = "-720"
         check(s.localHM(date) == "04:00" && s.localMDHM(date) == "11-13 04:00", "negative UTC offset uses previous date")
-        check(s.fireResultText(codex: false).contains("11-13 04:00:00")
-            && s.fireResultText(codex: true).contains("11-13 04:00:00"), "existing success records immediately follow new zone")
+        check(s.fireResultText(.claude).contains("11-13 04:00:00")
+            && s.fireResultText(.codex).contains("11-13 04:00:00"), "existing success records immediately follow new zone")
         check(s.menuTitle == countdown && s.windowEnd == date, "time zone changes preserve countdown and scheduling anchor")
         s.timeZoneSelection = "345"
         check(s.localHM(date) == "21:45", "quarter-hour offset is supported")
@@ -48,7 +48,7 @@ extension TestSuite {
         s.lastFireResult = "失败"
         s.codexLastFireResult = "失败"
         check(s.lastFireResultReset == nil && s.codexLastFireResultReset == nil, "new results clear previous success deadlines")
-        check(s.fireResultText(codex: false) == "失败", "errors do not inherit a stale reset timestamp")
+        check(s.fireResultText(.claude) == "失败", "errors do not inherit a stale reset timestamp")
         for seconds in [0.0, 0.001, 5, 46, 59, 59.999] {
             check(Store.nextClockMinute(after: date.addingTimeInterval(seconds)) == date.addingTimeInterval(60),
                   "next clock refresh aligns to minute boundary from second \(seconds)")

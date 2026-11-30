@@ -25,6 +25,57 @@ enum MenuBarArtwork {
         return drawnCodex
     }()
 
+    // Antigravity：像素风拱形“Λ”（与 Clawd 像素蟹同一风格），12×10 网格，按位置着彩虹色：
+    // 外侧左腿 浅蓝→绿→黄，顶部橙，右腿 红→紫→蓝；贴着内侧的像素偏蓝紫，形成立体感。
+    // 每行列出着色的列；前四行是实心的拱顶，之后两腿逐步外扩。
+    static let antigravityPixels: [(row: Int, cols: [Int])] = [
+        (0, [5, 6]),
+        (1, [4, 5, 6, 7]),
+        (2, [3, 4, 5, 6, 7, 8]),
+        (3, [3, 4, 5, 6, 7, 8]),
+        (4, [2, 3, 4, 7, 8, 9]),
+        (5, [2, 3, 8, 9]),
+        (6, [1, 2, 3, 8, 9, 10]),
+        (7, [1, 2, 9, 10]),
+        (8, [0, 1, 2, 9, 10, 11]),
+        (9, [0, 1, 10, 11])
+    ]
+
+    static func antigravityPixelColor(row: Int, col: Int) -> NSColor {
+        let v = CGFloat(row) / 9                 // 0 顶 → 1 底
+        let left = col <= 5
+        var hue: CGFloat
+        if row <= 1 {
+            hue = col <= 5 ? 0.09 : 0.04         // 顶部：橙 / 橙红
+        } else if left {
+            hue = 0.14 + 0.44 * (v - 0.2) / 0.8  // 黄 → 绿 → 青 → 浅蓝
+        } else {
+            hue = 1.0 - 0.38 * (v - 0.2) / 0.8   // 红 → 紫 → 蓝
+        }
+        // 贴着拱内侧的像素（左腿最右一格、右腿最左一格、第 3 行中间两格）整体偏向蓝紫
+        let cols = antigravityPixels[row].cols
+        let isInner = row >= 3 && (left ? !cols.contains(col + 1) : !cols.contains(col - 1))
+            || (row == 3 && (5...6).contains(col))
+        if isInner {
+            hue = left ? max(hue, 0.55) : min(hue, 0.74)
+            if row == 3 { hue = col <= 5 ? 0.57 : 0.75 }
+        }
+        hue = hue.truncatingRemainder(dividingBy: 1)
+        return NSColor(calibratedHue: hue, saturation: 0.78, brightness: 0.92, alpha: 1)
+    }
+
+    static let antigravity = NSImage(size: NSSize(width: 19.8, height: 19.8), flipped: true) { rect in
+        let cell = rect.width / 12
+        let top = (rect.height - cell * 10) / 2
+        for (row, cols) in antigravityPixels {
+            for col in cols {
+                antigravityPixelColor(row: row, col: col).setFill()
+                NSRect(x: CGFloat(col) * cell, y: top + CGFloat(row) * cell, width: cell, height: cell).fill()
+            }
+        }
+        return true
+    }
+
     private static let drawnCodex = NSImage(size: NSSize(width: 19.8, height: 19.8), flipped: true) { rect in
         guard let context = NSGraphicsContext.current?.cgContext else { return false }
         context.saveGState()

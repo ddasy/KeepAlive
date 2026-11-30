@@ -17,36 +17,36 @@ extension TestSuite {
         let current = Date()
         s.windowEnd = current.addingTimeInterval(4 * 3600) // Claude started one hour ago
         s.codexWindowClosed = true
-        check(s.crossWaitUntil(claude: false) != nil, "Codex defers against Claude server window")
-        check(s.crossWaitUntil(claude: true) == nil, "first side has no counterpart anchor")
+        check(s.crossWaitUntil(.codex) != nil, "Codex defers against Claude server window")
+        check(s.crossWaitUntil(.claude) == nil, "first side has no counterpart anchor")
         s.crossCentered = true
-        let centeredDeadline = s.crossWaitUntil(claude: false)!
+        let centeredDeadline = s.crossWaitUntil(.codex)!
         check(abs(centeredDeadline.timeIntervalSince(current.addingTimeInterval(90 * 60))) < 1,
               "centered scheduling targets 150 minutes from the other window start")
         s.crossCentered = false
         s.windowEnd = current.addingTimeInterval(2 * 3600)
-        check(s.crossWaitUntil(claude: false) == nil, "three-hour gap allowed")
+        check(s.crossWaitUntil(.codex) == nil, "three-hour gap allowed")
         s.windowEnd = current.addingTimeInterval(4.5 * 3600)
-        check(s.crossWaitUntil(claude: false)! > current.addingTimeInterval(5300), "manual new window recalculates deadline")
+        check(s.crossWaitUntil(.codex)! > current.addingTimeInterval(5300), "manual new window recalculates deadline")
         s.crossIntervalMinutes = 30
-        check(s.crossWaitUntil(claude: false)! < current.addingTimeInterval(2), "threshold change recalculates deadline")
+        check(s.crossWaitUntil(.codex)! < current.addingTimeInterval(2), "threshold change recalculates deadline")
         s.crossIntervalMinutes = 120
         s.codexAutoEnabled = false
-        check(s.crossWaitUntil(claude: false) == nil, "one side disabled restores independent mode")
+        check(s.crossWaitUntil(.codex) == nil, "one side disabled restores independent mode")
         s.codexAutoEnabled = true
         s.paused = true
-        check(s.crossWaitUntil(claude: false) == nil, "pause disables cross scheduling")
+        check(s.crossWaitUntil(.codex) == nil, "pause disables cross scheduling")
         s.paused = false
         s.crossKeepaliveEnabled = false
-        check(s.crossWaitUntil(claude: false) == nil, "feature off preserves old behavior")
+        check(s.crossWaitUntil(.codex) == nil, "feature off preserves old behavior")
         s.crossKeepaliveEnabled = true
         s.codexPrimaryReset = current.addingTimeInterval(4 * 3600)
         s.codexPrimaryReset = nil
-        check(s.crossWaitUntil(claude: true) != nil, "closed/unknown snapshot retains confirmed anchor")
+        check(s.crossWaitUntil(.claude) != nil, "closed/unknown snapshot retains confirmed anchor")
         let restored = Store(preferences: defaults, monitoring: false)
         check(restored.crossKeepaliveEnabled && restored.crossIntervalMinutes == 120, "settings persist")
-        check(restored.crossWaitUntil(claude: true) != nil, "Codex anchor survives restart")
-        check(restored.crossWaitUntil(claude: false) != nil, "Claude anchor survives restart")
+        check(restored.crossWaitUntil(.claude) != nil, "Codex anchor survives restart")
+        check(restored.crossWaitUntil(.codex) != nil, "Claude anchor survives restart")
         s.crossCentered = true
         let centeredRestored = Store(preferences: defaults, monitoring: false)
         check(centeredRestored.crossCentered && centeredRestored.crossIntervalMinutes == 120,
@@ -64,18 +64,18 @@ extension TestSuite {
         s.codexPrimaryReset = current.addingTimeInterval(100)
         s.codexPrimaryReset = current.addingTimeInterval(-3600)
         s.codexWindowClosed = true
-        check(!s.crossYieldsPriority(claude: true), "overdue earlier Claude has priority")
-        check(s.crossYieldsPriority(claude: false), "overdue later Codex yields")
+        check(!s.crossYieldsPriority(.claude), "overdue earlier Claude has priority")
+        check(s.crossYieldsPriority(.codex), "overdue later Codex yields")
         s.codexPrimaryReset = current.addingTimeInterval(-10800)
-        check(s.crossYieldsPriority(claude: true), "overdue earlier Codex has priority")
-        check(!s.crossYieldsPriority(claude: false), "earlier Codex proceeds")
+        check(s.crossYieldsPriority(.claude), "overdue earlier Codex has priority")
+        check(!s.crossYieldsPriority(.codex), "earlier Codex proceeds")
         s.codexPrimaryReset = current.addingTimeInterval(-3600)
         s.sevenPct = 100
         s.sevenReset = current.addingTimeInterval(86400)
-        check(!s.crossYieldsPriority(claude: false), "weekly-blocked counterpart cannot starve Codex")
+        check(!s.crossYieldsPriority(.codex), "weekly-blocked counterpart cannot starve Codex")
         s.sevenPct = 0
         s.lastFire = current // newly successful CLI fire, server snapshot not yet updated
-        check(s.crossWaitUntil(claude: false) != nil, "new successful fire supersedes obsolete window")
+        check(s.crossWaitUntil(.codex) != nil, "new successful fire supersedes obsolete window")
         // 模拟八次续窗，验证延后不会让每轮互相推迟或挤回同一时间。
         var ends = [base, base.addingTimeInterval(3600)]
         var starts = ends.map { $0.addingTimeInterval(-18000) }

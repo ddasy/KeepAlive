@@ -40,7 +40,7 @@ extension TestSuite {
         check(restored.codexFirst && restored.automaticSorting && restored.hideCountdown, "all display preferences restore from the injected suite")
         check(!restored.autoQueryOnOpen && restored.paused && restored.windowEnd == base, "lifecycle preferences and window anchor restore")
         check(restored.menuControls(hidden: true) == [.claude, .codex], "existing partially hidden controls remain below settings in original order")
-        check(restored.menuControls(hidden: false) == [.cross, .login, .query, .sort, .countdown], "existing visible controls remain above settings")
+        check(restored.menuControls(hidden: false) == [.antigravity, .cross, .login, .query, .sort, .countdown], "existing visible controls remain above settings")
         for control in MenuControl.allCases {
             check(restored.menuControls(hidden: true).contains(control)
                 != restored.menuControls(hidden: false).contains(control), "each control belongs to exactly one region")

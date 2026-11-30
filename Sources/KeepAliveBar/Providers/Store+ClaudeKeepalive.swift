@@ -2,8 +2,8 @@ import Foundation
 
 extension Store {
     func fire() async {
-        guard claudeAutoEnabled, !paused, !busyFiring, !codexActing,
-              !crossYieldsPriority(claude: true), crossAllowsFire(claude: true) else { return }
+        guard claudeAutoEnabled, !paused, !busyFiring, !codexActing, !antigravityActing,
+              !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return }
         busyFiring = true
         defer { busyFiring = false }
         lastAttempt = Date()   // 记录尝试时刻（成功/失败都算）→ 失败后按 retryIntervalSec 退避重试

@@ -50,10 +50,22 @@ extension Store {
     func localMonthDayHM(_ date: Date) -> String { formattedTime(date, format: "M月d日 HH:mm") }
 
     // 成功记录保存 Date，切换时区时即时重绘，不能缓存带旧时区的时间字符串。
-    func fireResultText(codex: Bool) -> String {
-        let text = codex ? codexLastFireResult : lastFireResult
-        let reset = codex ? codexLastFireResultReset : lastFireResultReset
+    func fireResultText(_ kind: AIKind) -> String {
+        let text: String, reset: Date?
+        switch kind {
+        case .claude: text = lastFireResult; reset = lastFireResultReset
+        case .codex: text = codexLastFireResult; reset = codexLastFireResultReset
+        case .antigravity: text = antigravityLastFireResult; reset = antigravityLastFireResultReset
+        }
         return reset.map { text + "：新窗口 \(fmt($0)) 重置" } ?? text
+    }
+
+    func lastFireDate(_ kind: AIKind) -> Date? {
+        switch kind {
+        case .claude: return lastFire
+        case .codex: return codexLastFire
+        case .antigravity: return antigravityLastFire
+        }
     }
 }
 // 用量条。刻意不用 ProgressView：它在 macOS 上是 NSProgressIndicator 包出来的 AppKit 控件，

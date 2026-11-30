@@ -7,8 +7,18 @@ enum CrossKeepalivePolicy {
     static let grid: TimeInterval = 1800
     static let centerMinutes: Double = 150
 
-    static func minutes(_ value: Double) -> Double {
-        value.isFinite ? min(145, max(30, value)) : 120
+    // 居中模式按参与保活的 AI 数平分 5 小时：两款 150 分钟，三款 100 分钟。
+    static func centerSpacingMinutes(participants: Int) -> Double {
+        window / 60 / Double(max(2, participants))
+    }
+
+    // “间隔大于 N 分钟”的可持续上限：两款 145 分钟，三款 95 分钟（比平分值少 5 分钟）。
+    static func maxMinutes(participants: Int) -> Double {
+        participants <= 2 ? 145 : centerSpacingMinutes(participants: participants) - 5
+    }
+
+    static func minutes(_ value: Double, participants: Int = 2) -> Double {
+        value.isFinite ? min(maxMinutes(participants: participants), max(30, value)) : 120
     }
 
     // 相位由已知的窗口边界反推（边界必在网格上）。观测到的边界带 ±1s 抖动
@@ -49,19 +59,27 @@ enum CrossKeepalivePolicy {
         return now < deadline ? deadline : nil
     }
 
-    // 居中模式：目标是对方最新窗口起点之后 150 分钟，不加严格大于的 1 秒。
+    // 居中模式：目标是其他 AI 最新窗口起点之后 spacingMinutes（两款 150、三款 100），不加严格大于的 1 秒。
     // Claude 侧把目标取到最近网格点；若最近点已经过去，立即开火即可，因为此时开火
     // 仍会落入该网格对应的 [G, G + 30m) 区间。Codex 侧没有网格，直接使用目标时刻。
-    static func centeredDeferredUntil(now: Date, otherStart: Date?, gridAnchor: Date? = nil) -> Date? {
+    static func centeredDeferredUntil(now: Date, otherStart: Date?, gridAnchor: Date? = nil,
+                                      spacingMinutes: Double = centerMinutes) -> Date? {
         guard let start = otherStart, start <= now else { return nil }
-        let target = start.addingTimeInterval(centerMinutes * 60)
+        let target = start.addingTimeInterval(spacingMinutes * 60)
         let deadline = alignedNearest(target, anchor: gridAnchor)
         return now < deadline ? deadline : nil
     }
 
-    // 睡眠恢复/同时过期时，先到期者优先；同刻或未知时间时 Claude 优先。
+    // 睡眠恢复/同时过期时，先到期者优先；有未知时间或同刻时按 Claude → Codex → Antigravity 的固定顺序。
+    // candidates 须按该固定顺序排列。
+    static func firstDue(_ candidates: [(kind: AIKind, end: Date?)]) -> AIKind? {
+        guard !candidates.contains(where: { $0.end == nil }) else { return candidates.first?.kind }
+        var best = candidates.first
+        for candidate in candidates.dropFirst() where candidate.end! < best!.end! { best = candidate }
+        return best?.kind
+    }
+
     static func claudeFirst(claudeEnd: Date?, codexEnd: Date?) -> Bool {
-        guard let c = claudeEnd, let x = codexEnd else { return true }
-        return c <= x
+        firstDue([(.claude, claudeEnd), (.codex, codexEnd)]) == .claude
     }
 }

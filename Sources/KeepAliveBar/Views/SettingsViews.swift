@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 // 卡片式开关：不再使用系统滑轨。整张卡片/整行都是点击区域，开启时以轻量强调色和勾选标记反馈。
 // 仍然只修改传入的 Binding，具体副作用（例如 SMAppService）继续由 Binding 的 setter 负责。
@@ -22,50 +23,76 @@ struct ToggleCheckmark: View {
     }
 }
 
+// 保活卡片：三款并排，图标与菜单栏同源。开启＝强调色底 + 右上角小勾；关闭＝图标置灰。
+// 整张卡片是点击区域，只修改传入的 Binding。
 struct KeepAliveToggleCard: View {
-    let title: String
-    let mark: String
+    let kind: AIKind
     @Binding var isOn: Bool
+    var help: String? = nil
+
+    private var icon: NSImage? {
+        switch kind {
+        case .claude: return MenuBarArtwork.clawd
+        case .codex: return MenuBarArtwork.codex
+        case .antigravity: return MenuBarArtwork.antigravity
+        }
+    }
 
     var body: some View {
         Button {
             withAnimation(.easeInOut(duration: 0.16)) { isOn.toggle() }
         } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top) {
-                    Text(mark)
-                        .font(.caption2.weight(.semibold).monospaced())
-                        .foregroundStyle(isOn ? Color.white : Color.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isOn ? Color.accentColor : Color.primary.opacity(0.075))
-                        )
-                    Spacer(minLength: 8)
-                    ToggleCheckmark(isOn: isOn)
+            VStack(spacing: 6) {
+                Group {
+                    if let icon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                    } else {
+                        Text(kind.mark).font(.caption.weight(.bold).monospaced())
+                    }
                 }
+                .frame(width: 26, height: 22)
+                .saturation(isOn ? 1 : 0)
+                .opacity(isOn ? 1 : 0.45)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.caption.weight(.semibold))
-                    Text(isOn ? "正在保活" : "已关闭")
+                VStack(spacing: 1) {
+                    Text(kind.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isOn ? Color.primary : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Text(isOn ? "保活中" : "已关闭")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isOn ? Color.accentColor : Color.secondary.opacity(0.8))
                 }
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isOn ? Color.accentColor.opacity(0.095) : Color.primary.opacity(0.035))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isOn ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isOn ? Color.accentColor.opacity(0.38) : Color.secondary.opacity(0.18), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(isOn ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.15), lineWidth: 1)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(alignment: .topTrailing) {
+                if isOn {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(5)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(title) 保活")
+        .help(help ?? "\(kind.title) 保活：\(isOn ? "已开启，点击关闭" : "已关闭，点击开启")")
+        .accessibilityLabel("\(kind.title) 保活")
         .accessibilityValue(isOn ? "已开启" : "已关闭")
     }
 }
@@ -120,6 +147,9 @@ struct ControlSections: View {
             if s.codexLastFireFailed, !s.codexLastFireResult.isEmpty {
                 Text(s.codexLastFireResult).font(.caption2).foregroundStyle(.red)
             }
+            if s.antigravityAutoEnabled, s.antigravityLastFireFailed, !s.antigravityLastFireResult.isEmpty {
+                Text(s.antigravityLastFireResult).font(.caption2).foregroundStyle(.red)
+            }
             if let e = s.lastError {
                 Text(e).font(.caption2).foregroundStyle(.red)
             }
@@ -135,9 +165,16 @@ struct FeatureControls: View {
         s.menuControls(hidden: hidden).contains(control)
     }
 
+    // 本机没有 agy 时不显示 Antigravity 卡片。
+    private var showsAntigravityCard: Bool {
+        includes(.antigravity) && s.antigravityAvailable
+    }
+
+    private var centerText: String { "居中（约 \(Store.dhm(s.crossCenterMinutes * 60))）" }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if includes(.claude) || includes(.codex) || includes(.cross) {
+            if includes(.claude) || includes(.codex) || showsAntigravityCard || includes(.cross) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("保活")
                         .font(.caption2)
@@ -145,33 +182,38 @@ struct FeatureControls: View {
                         .padding(.leading, 4)
                     HStack(spacing: 8) {
                         if includes(.claude) {
-                            KeepAliveToggleCard(title: "Claude", mark: "C", isOn: $s.claudeAutoEnabled)
+                            KeepAliveToggleCard(kind: .claude, isOn: $s.claudeAutoEnabled)
                         }
                         if includes(.codex) {
-                            KeepAliveToggleCard(title: "Codex", mark: ">_", isOn: $s.codexAutoEnabled)
+                            KeepAliveToggleCard(kind: .codex, isOn: $s.codexAutoEnabled)
+                        }
+                        if showsAntigravityCard {
+                            KeepAliveToggleCard(kind: .antigravity, isOn: $s.antigravityAutoEnabled,
+                                                help: "Antigravity 保活：只开 Gemini 组的 5 小时窗口（用 Gemini 3.8 Flash Low 发一条 Reply OK，随后删除会话）；Claude 组不保活")
                         }
                     }
                     if includes(.cross) {
                         HStack(spacing: 10) {
                             Text("交叉保活").font(.caption)
+                                .help("开启保活的 AI 依次错开开窗。居中：按参与的 AI 数平分 5 小时（两款约 2h30m，三款约 1h40m）。")
                             Spacer(minLength: 0)
                             Menu {
                                 Button {
                                     s.crossCentered = true
                                 } label: {
                                     if s.crossCentered {
-                                        Label("居中", systemImage: "checkmark")
+                                        Label(centerText, systemImage: "checkmark")
                                     } else {
-                                        Text("居中")
+                                        Text(centerText)
                                     }
                                 }
                                 Divider()
-                                ForEach(Array(stride(from: 30, through: 145, by: 5)), id: \.self) { minutes in
+                                ForEach(Array(stride(from: 30, through: Int(s.crossMaxIntervalMinutes), by: 5)), id: \.self) { minutes in
                                     Button {
                                         s.crossCentered = false
                                         s.crossIntervalMinutes = Double(minutes)
                                     } label: {
-                                        if !s.crossCentered && Int(s.crossIntervalMinutes) == minutes {
+                                        if !s.crossCentered && Int(s.effectiveCrossIntervalMinutes) == minutes {
                                             Label("\(minutes) 分钟", systemImage: "checkmark")
                                         } else {
                                             Text("\(minutes) 分钟")
@@ -179,13 +221,13 @@ struct FeatureControls: View {
                                     }
                                 }
                             } label: {
-                                Text(s.crossCentered ? "居中" : "间隔＞\(Int(s.crossIntervalMinutes)) 分钟")
+                                Text(s.crossCentered ? "居中" : "间隔＞\(Int(s.effectiveCrossIntervalMinutes)) 分钟")
                                     .font(.caption)
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
                             .accessibilityLabel("交叉保活间隔")
-                            .accessibilityValue(s.crossCentered ? "居中，约 2 小时 30 分钟" : "大于 \(Int(s.crossIntervalMinutes)) 分钟")
+                            .accessibilityValue(s.crossCentered ? centerText : "大于 \(Int(s.effectiveCrossIntervalMinutes)) 分钟")
                             Button {
                                 withAnimation(.easeInOut(duration: 0.16)) {
                                     s.crossKeepaliveEnabled.toggle()
@@ -323,6 +365,7 @@ struct KeepaliveActivitySection: View {
         var who: [String] = []
         if s.claudeAutoEnabled, s.claudeWeeklyBlocked { who.append("Claude") }
         if s.codexAutoEnabled, s.codexWeeklyBlocked { who.append("Codex") }
+        if s.antigravityAutoEnabled, s.antigravityWeeklyBlocked { who.append("Antigravity Gemini") }
         guard !who.isEmpty else { return nil }
         return "\(who.joined(separator: " / ")) 周限已用尽，暂不保活（周重置后自动恢复）"
     }
@@ -332,13 +375,13 @@ struct KeepaliveActivitySection: View {
             if let text = blockedText {
                 Text(text).font(.caption).foregroundStyle(.secondary)
             }
-            if s.busyFiring {
+            if s.busyFiring || s.antigravityActing {
                 Text("保活中…").font(.caption).foregroundStyle(.secondary)
             }
-            ForEach(s.displayedCodexFirst ? [true, false] : [false, true], id: \.self) { codex in
-                let title = codex ? "Codex" : "Claude"
-                let lastFire = codex ? s.codexLastFire : s.lastFire
-                let result = s.fireResultText(codex: codex)
+            ForEach(s.displayedOrder) { kind in
+                let title = kind.title
+                let lastFire = s.lastFireDate(kind)
+                let result = s.fireResultText(kind)
                 if let lastFire {
                     Text("上次 \(title) 保活：\(s.localMDHM(lastFire))")
                         .font(.caption2).foregroundStyle(.secondary)
@@ -347,9 +390,7 @@ struct KeepaliveActivitySection: View {
                     Text(result).font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            if s.lastFire == nil && s.codexLastFire == nil
-                && s.lastFireResult.isEmpty && s.codexLastFireResult.isEmpty
-            {
+            if AIKind.allCases.allSatisfy({ s.lastFireDate($0) == nil && s.fireResultText($0).isEmpty }) {
                 Text("暂无保活记录").font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -366,7 +407,7 @@ struct CrossKeepaliveTimingView: View {
                 Label("交叉保活", systemImage: "clock.arrow.2.circlepath")
                     .font(.caption.weight(.semibold))
                 Spacer(minLength: 4)
-                Text(s.crossCentered ? "居中 ≈2h30m" : "间隔＞\(Int(s.crossIntervalMinutes)) 分钟")
+                Text(s.crossCentered ? "居中 ≈\(Store.hhmm(s.crossCenterMinutes * 60))" : "间隔＞\(Int(s.effectiveCrossIntervalMinutes)) 分钟")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Text(s.crossStatus)

@@ -70,4 +70,46 @@ enum Shell {
         let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1   // WIFEXITED ? WEXITSTATUS : 异常
         return (String(data: out, encoding: .utf8) ?? "", code)
     }
+
+    // 只读查询用：子进程同样“脱钩”钥匙串责任，stdout 写进文件、stdin/stderr 接 /dev/null，并在 cwd 下运行。
+    // 不用管道：CLI 若拉起继承 stdout 的后台进程，管道永远等不到 EOF；这里只等主进程退出。
+    // 超时后 SIGKILL 主进程，返回 timedOut=true。
+    static func runDisclaimedToFile(_ launch: String, _ args: [String], env: [String: String],
+                                    cwd: String, stdoutPath: String,
+                                    timeout: TimeInterval) -> (code: Int32, timedOut: Bool) {
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        _ = setDisclaim?(&attr, 1)
+
+        var fa: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fa)
+        defer { posix_spawn_file_actions_destroy(&fa) }
+        posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_addopen(&fa, 1, stdoutPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0)
+        posix_spawn_file_actions_addchdir_np(&fa, cwd)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = ([launch] + args).map { strdup($0) }
+        cArgs.append(nil)
+        var cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup("\($0.key)=\($0.value)") }
+        cEnv.append(nil)
+        defer { for p in cArgs where p != nil { free(p) }; for p in cEnv where p != nil { free(p) } }
+
+        var pid: pid_t = 0
+        guard posix_spawn(&pid, launch, &fa, &attr, cArgs, cEnv) == 0 else { return (-1, false) }
+
+        let deadline = Date().addingTimeInterval(timeout)
+        var status: Int32 = 0
+        while waitpid(pid, &status, WNOHANG) == 0 {
+            if Date() >= deadline {
+                kill(pid, SIGKILL)
+                waitpid(pid, &status, 0)
+                return (-1, true)
+            }
+            usleep(200_000)
+        }
+        let code: Int32 = (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
+        return (code, false)
+    }
 }
