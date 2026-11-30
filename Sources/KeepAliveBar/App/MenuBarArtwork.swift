@@ -25,52 +25,35 @@ enum MenuBarArtwork {
         return drawnCodex
     }()
 
-    // Antigravity：像素风拱形“Λ”（与 Clawd 像素蟹同一风格），12×10 网格，按位置着彩虹色：
-    // 外侧左腿 浅蓝→绿→黄，顶部橙，右腿 红→紫→蓝；贴着内侧的像素偏蓝紫，形成立体感。
-    // 每行列出着色的列；前四行是实心的拱顶，之后两腿逐步外扩。
-    static let antigravityPixels: [(row: Int, cols: [Int])] = [
-        (0, [5, 6]),
-        (1, [4, 5, 6, 7]),
-        (2, [3, 4, 5, 6, 7, 8]),
-        (3, [3, 4, 5, 6, 7, 8]),
-        (4, [2, 3, 4, 7, 8, 9]),
-        (5, [2, 3, 8, 9]),
-        (6, [1, 2, 3, 8, 9, 10]),
-        (7, [1, 2, 9, 10]),
-        (8, [0, 1, 2, 9, 10, 11]),
-        (9, [0, 1, 10, 11])
+    // 参考图的 12×10 色块，从左上角逐行排列，nil 表示透明。
+    private static let antigravityPixels: [[UInt32?]] = [
+        [     nil,      nil,      nil,      nil,      nil, 0xFF7700, 0xFF5115,      nil,      nil,      nil,      nil,      nil],
+        [     nil,      nil,      nil,      nil, 0xDBA100, 0xFF7600, 0xFF5116, 0xFF2E21,      nil,      nil,      nil,      nil],
+        [     nil,      nil,      nil, 0x84BC1A, 0xA7A813, 0xE88317, 0xFF590F, 0xFF4416, 0xFF2929,      nil,      nil,      nil],
+        [     nil,      nil,      nil, 0x61C028, 0x50AC40, 0xCB802F, 0xFF592A, 0xED4439, 0xEF2643,      nil,      nil,      nil],
+        [     nil,      nil, 0x54BC2D, 0x45BD3B, 0x319E7A, 0x3B80A8, 0x735CA5, 0x6157BD, 0x90419C, 0x943F89,      nil,      nil],
+        [     nil,      nil, 0x59C130, 0x18B168, 0x0086DE,      nil,      nil, 0x2B67E6, 0x5D55CB, 0x8449AB,      nil,      nil],
+        [     nil,      nil, 0x29BE63, 0x00A39C,      nil,      nil,      nil,      nil, 0x2A69EE, 0x575AD7,      nil,      nil],
+        [     nil, 0x3CC17E, 0x30B0CF, 0x009AD9,      nil,      nil,      nil,      nil, 0x0E73FF, 0x2A69F6, 0x4E60E2,      nil],
+        [     nil, 0x38C18F, 0x35A8FB,      nil,      nil,      nil,      nil,      nil,      nil, 0x0070FF, 0x266AFB,      nil],
+        [0x39ACF7, 0x35A8FB,      nil,      nil,      nil,      nil,      nil,      nil,      nil,      nil, 0x056CFF, 0x126EFF]
     ]
 
-    static func antigravityPixelColor(row: Int, col: Int) -> NSColor {
-        let v = CGFloat(row) / 9                 // 0 顶 → 1 底
-        let left = col <= 5
-        var hue: CGFloat
-        if row <= 1 {
-            hue = col <= 5 ? 0.09 : 0.04         // 顶部：橙 / 橙红
-        } else if left {
-            hue = 0.14 + 0.44 * (v - 0.2) / 0.8  // 黄 → 绿 → 青 → 浅蓝
-        } else {
-            hue = 1.0 - 0.38 * (v - 0.2) / 0.8   // 红 → 紫 → 蓝
-        }
-        // 贴着拱内侧的像素（左腿最右一格、右腿最左一格、第 3 行中间两格）整体偏向蓝紫
-        let cols = antigravityPixels[row].cols
-        let isInner = row >= 3 && (left ? !cols.contains(col + 1) : !cols.contains(col - 1))
-            || (row == 3 && (5...6).contains(col))
-        if isInner {
-            hue = left ? max(hue, 0.55) : min(hue, 0.74)
-            if row == 3 { hue = col <= 5 ? 0.57 : 0.75 }
-        }
-        hue = hue.truncatingRemainder(dividingBy: 1)
-        return NSColor(calibratedHue: hue, saturation: 0.78, brightness: 0.92, alpha: 1)
-    }
+    static let antigravity = NSImage(size: NSSize(width: 23.4, height: 18.2), flipped: true) { rect in
+        guard let context = NSGraphicsContext.current?.cgContext else { return false }
+        context.saveGState()
+        defer { context.restoreGState() }
 
-    static let antigravity = NSImage(size: NSSize(width: 19.8, height: 19.8), flipped: true) { rect in
-        let cell = rect.width / 12
-        let top = (rect.height - cell * 10) / 2
-        for (row, cols) in antigravityPixels {
-            for col in cols {
-                antigravityPixelColor(row: row, col: col).setFill()
-                NSRect(x: CGFloat(col) * cell, y: top + CGFloat(row) * cell, width: cell, height: cell).fill()
+        // 保留参考图的色块比例和四周留白。
+        context.scaleBy(x: rect.width / 234, y: rect.height / 182)
+        context.setShouldAntialias(false)
+        for (row, colors) in antigravityPixels.enumerated() {
+            for (column, color) in colors.enumerated() {
+                guard let color else { continue }
+                NSColor(srgbRed: CGFloat(color >> 16) / 255,
+                        green: CGFloat((color >> 8) & 0xFF) / 255,
+                        blue: CGFloat(color & 0xFF) / 255, alpha: 1).setFill()
+                NSRect(x: 30 + column * 14, y: 28 + row * 13, width: 14, height: 13).fill()
             }
         }
         return true
