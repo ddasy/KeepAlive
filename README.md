@@ -39,7 +39,7 @@ The keepalive message is a **direct HTTP inference request** on your existing su
 - ↔️ **Cross keepalive** — keep the two windows staggered by a threshold you choose (30–145 min in 5-minute steps), or pick **Centered** to hold them ~150 minutes apart, the exact midpoint of two 5-hour cycles. The later side simply waits instead of firing early.
 - 🔀 **Independent switches** — Claude keepalive and Codex keepalive are separate toggles; run one, the other, or both.
 - ⏱️ **Tightened polling when it matters** — Codex anchors its window to the *message* moment, so every second late is a second lost. Polling drops from 5 minutes to 20 seconds as the deadline approaches, cutting the average loss from ~2.5 min to ~10 s. Claude's windows align to the half hour, so it doesn't need the rush.
-- 🛡️ **Weekly-limit gate** — when the weekly quota is exhausted, keepalive stops instead of hammering a wall every few minutes, and resumes automatically after the weekly reset. The popover tells you why it's paused.
+- 🛡️ **Weekly-limit gate** — when the weekly quota is exhausted, keepalive stops instead of hammering a wall every few minutes, and resumes automatically after the weekly reset. The popover tells you why it's paused, and the 5-hour bar (card and menu-bar fill) shows 100% until the weekly reset.
 - 🔑 **Login-expiry warning** — shows the keychain's `refreshTokenExpiresAt`, warns 3 days ahead, and puts a `⚠︎` in the menu bar (kept even when the countdown is hidden) so a silently expired login doesn't quietly stop everything.
 - 🎛️ **A menu bar you arrange** — reorder or hide individual controls, choose automatic or manual ordering of the Claude/Codex cards, and tune the menu-bar usage bar's fill and track opacity. Everything persists across restarts.
 - 🤖 **Headless mode too** — prefer no UI? The same logic runs as a launchd agent (`keepalive.sh`), stateless and self-healing across sleep and reboot, with a read-only `status.sh` panel.
@@ -122,6 +122,7 @@ Click the menu bar icon:
 | Section | What it shows / does |
 |---|---|
 | **Usage** | Claude and Codex, 5-hour and weekly, with reset times and Claude's login expiry. Display only — no side effects |
+| **Claude source** | Select local Claude or Cage in the Claude section. Cage mode checks for accounts about once a minute, and applies the Claude keepalive switch to all ready accounts, including new ones. Quota refreshes and keepalive messages use the selected account’s Cage environment: that account's Claude Code reads the same usage data as local mode, and Cage's cached quota is not used. |
 | **Claude Keepalive** | Auto-open the next Claude window when the current one closes |
 | **Codex Keepalive** | Same for Codex — independent switch |
 | **Cross keepalive** | Under **Settings → Keepalive**: minimum spacing between the two sides' window starts (default 120 min), or **Centered** (~150 min apart) |
@@ -133,6 +134,10 @@ Click the menu bar icon:
 | **Refresh / Quit** | |
 
 ### Cross keepalive, concretely
+
+Each ready Cage Claude account contributes a separate window. Two Claude accounts plus Codex and Antigravity give a centered target of 300 ÷ 4 = 75 minutes. A side whose weekly limit is used up sits out until its weekly reset: with Antigravity exhausted, the remaining three center at 100 minutes.
+
+With several sides, Centered also avoids a slot another side is about to renew into: if #03 started at 05:10 and Codex renews at 06:50, #01 waits for 08:30 instead of starting together with Codex at 06:50, so the three reset at 10:10, 11:50 and 13:30, 100 minutes apart. Once a 5-hour window has expired, its card shows the expected activation time (「预计激活 HH:mm」).
 
 Two 5-hour cycles that are stably staggered always sum to 5 hours between adjacent starts — so the furthest apart they can be is **2.5 hours**, which is what **Centered** targets.
 

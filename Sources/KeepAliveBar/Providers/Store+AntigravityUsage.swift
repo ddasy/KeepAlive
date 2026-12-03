@@ -113,6 +113,10 @@ extension Store {
         return Store.weeklyBlocked(weekly.usedPercent, weekly.resetsAt, now)
     }
 
+    func antigravityGroupWeeklyReset(_ group: String) -> Date? {
+        antigravityQuotas.first { $0.group == group && $0.window == .weekly }?.resetsAt
+    }
+
     // 所有组的周限都用尽 → 整个 Antigravity 暂停保活。
     var antigravityWeeklyBlocked: Bool {
         let groups = Set(antigravityFiveHourQuotas.map(\.group))
@@ -143,9 +147,11 @@ extension Store {
         !antigravityGroupsNeedingWindow(buffer: antigravityBufferSec).isEmpty
     }
 
-    // 菜单栏填充：保活组 5h 用量取最大值（已过期的按 0 计），与卡片显示口径一致。
+    // 菜单栏填充：保活组 5h 用量取最大值（已过期的按 0 计，周限用尽的按 100 计），与卡片显示口径一致。
+    // 只用于显示，保活判断不读它。
     var antigravityFiveHourUsed: Double? {
         let values = antigravityFiveHourQuotas.compactMap { quota -> Double? in
+            if antigravityGroupWeeklyBlocked(quota.group) { return 100 }
             if let reset = quota.resetsAt, reset <= now { return 0 }
             return quota.usedPercent
         }

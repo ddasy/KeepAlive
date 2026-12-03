@@ -10,6 +10,7 @@ extension Store {
     func boolStr(_ b: Bool?) -> String { b.map { $0 ? "true" : "false" } ?? "nil" }
 
     func log(_ s: String) {
+        guard monitoringEnabled else { return }
         try? FileManager.default.createDirectory(atPath: supportDir, withIntermediateDirectories: true)
         let line = "\(formattedTime(Date(), format: "yyyy-MM-dd HH:mm:ss ZZZZZ"))  \(s)\n"
         let path = "\(supportDir)/keepalive.log"

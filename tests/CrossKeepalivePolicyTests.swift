@@ -74,6 +74,23 @@ extension TestSuite {
     }
 
     func testCenteredCrossKeepalivePolicy() {
+        // 实际场景（三方，100 分钟）：此刻 06:20，#03 05:10 开窗，Codex 01:50 开窗、06:50 到期续窗。
+        let minute: TimeInterval = 60
+        let third = base.addingTimeInterval(-70 * minute), codex = base.addingTimeInterval(-270 * minute)
+        check(CrossKeepalivePolicy.centeredDeferredUntil(now: base, otherStarts: [third], spacingMinutes: 100)
+              == base.addingTimeInterval(30 * minute), "without another window the target is 100 minutes after #03")
+        check(CrossKeepalivePolicy.centeredDeferredUntil(now: base, otherStarts: [third, codex], spacingMinutes: 100)
+              == base.addingTimeInterval(130 * minute),
+              "a target that lands on Codex's next window start moves to the free slot (08:30, not 06:50)")
+        check(CrossKeepalivePolicy.centeredDeferredUntil(now: base.addingTimeInterval(40 * minute),
+                                                         otherStarts: [third, codex], spacingMinutes: 100)
+              == base.addingTimeInterval(130 * minute), "a missed but occupied target still waits for the free slot")
+        check(CrossKeepalivePolicy.centeredDeferredUntil(now: base.addingTimeInterval(31.5 * minute),
+                                                         otherStarts: [third], spacingMinutes: 100) == nil,
+              "Codex renewing at its own expiry fills the slot 100 minutes after #03")
+        let overdue = base.addingTimeInterval(-570 * minute)   // 早该在 4 小时前续窗却没有续：下一轮起点未知
+        check(CrossKeepalivePolicy.centeredDeferredUntil(now: base, otherStarts: [third, overdue], spacingMinutes: 100)
+              == base.addingTimeInterval(30 * minute), "a long-overdue window does not occupy a slot")
         let center = CrossKeepalivePolicy.centerMinutes * 60
         let other = base
         check(CrossKeepalivePolicy.centeredDeferredUntil(

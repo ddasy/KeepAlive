@@ -30,7 +30,13 @@ extension Store {
         await readCodexUsage()          // Codex：先查远程用量，失败时回退本地快照
         if !crossActive { maybeActCodex() }
         guard !paused else { return }   // 暂停：仅停止 Claude 的 GET 与续窗（不影响上面的 Codex）
+        if claudeSource == .cage {
+            await refreshCageAccounts()
+            return
+        }
+        let generation = claudeGeneration
         guard await proxyEnabled() else {   // 前置条件：代理未开则跳过用量刷新（Codex 已在上方读完）
+            guard generation == claudeGeneration else { return }
             lastError = "Claude：代理未开启，已跳过用量刷新"
             log("REFRESH abort: 代理未开启")
             scheduleRefreshRetry("代理未开启")
@@ -38,12 +44,14 @@ extension Store {
         }
         // 只读钥匙串里最新的 token；有 claude 进程时由它们换 token，App 不插手（见 ClaudeTokenPolicy）。
         // 拿不到可用 token 就不发请求：无效凭据一次都不该打出去，401/429 刷屏就是这么来的。
+        guard generation == claudeGeneration else { return }
         let usable = await usableClaudeToken()
         var cred = usable.cred, token = usable.token
         let reason = usable.reason
         // 循环只为 401 后改用新 token 重试一次；其余每条路径都以 return 收尾，不会转第二圈。
         var retried401 = false
         while true {
+            guard generation == claudeGeneration, !paused else { return }
             guard let tok = token else {
                 lastError = "Claude：\(reason)"
                 log("REFRESH abort: \(reason)（token \(tokenExpStr(cred.expiresAtMs))）→ 跳过 GET")
@@ -60,6 +68,7 @@ extension Store {
             do {
                 lastUsageQuery = Date()
                 let (data, resp) = try await URLSession.shared.data(for: req)
+                guard generation == claudeGeneration, !paused else { return }
                 if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                     // 关键诊断：状态码 + token 过期状态 + 服务端错误体（含 authentication_error 等具体类型）。
                     // 401 时这行能一眼分清是「token 已过期」还是「被吊销/无效」，不再只看到红字一闪。
@@ -124,6 +133,7 @@ extension Store {
                 }
                 return
             } catch {
+                guard generation == claudeGeneration else { return }
                 // 带上 NSError 的 domain#code：区分连接中断(-1005)/超时(-1001)/离线(-1009)/SSL(-1200) 等，
                 // 对代理不稳的场景特别有用——localizedDescription 三种都可能是「网络连接已丢失」。
                 let ns = error as NSError

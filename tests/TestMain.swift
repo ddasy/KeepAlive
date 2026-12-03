@@ -15,7 +15,7 @@ final class TestSuite {
 
     func reset() { defaults.removePersistentDomain(forName: suiteName) }
 
-    func run() {
+    func run() async {
         defer { reset() }
         testTimeZone()
         reset()
@@ -33,11 +33,15 @@ final class TestSuite {
         testTemporaryOrder()
         reset()
         testStoreScheduling()
+        reset()
+        testPendingKeepalive()
+        reset()
+        await testCage()
         print("PASS: \(checks) checks (production sources; isolated settings; no network or inference requests)")
     }
 }
 
 @main
 struct TestMain {
-    @MainActor static func main() { TestSuite().run() }
+    @MainActor static func main() async { await TestSuite().run() }
 }

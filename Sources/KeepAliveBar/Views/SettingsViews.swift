@@ -141,7 +141,7 @@ struct ControlSections: View {
                 Button("退出") { NSApp.terminate(nil) }
             }
 
-            if s.lastFireFailed, !s.lastFireResult.isEmpty {
+            if s.claudeSource == .local, s.lastFireFailed, !s.lastFireResult.isEmpty {
                 Text(s.lastFireResult).font(.caption2).foregroundStyle(.red)
             }
             if s.codexLastFireFailed, !s.codexLastFireResult.isEmpty {
@@ -150,7 +150,7 @@ struct ControlSections: View {
             if s.antigravityAutoEnabled, s.antigravityLastFireFailed, !s.antigravityLastFireResult.isEmpty {
                 Text(s.antigravityLastFireResult).font(.caption2).foregroundStyle(.red)
             }
-            if let e = s.lastError {
+            if let e = s.lastError, s.claudeSource == .local || !e.hasPrefix("Claude") {
                 Text(e).font(.caption2).foregroundStyle(.red)
             }
         }
@@ -195,7 +195,7 @@ struct FeatureControls: View {
                     if includes(.cross) {
                         HStack(spacing: 10) {
                             Text("交叉保活").font(.caption)
-                                .help("开启保活的 AI 依次错开开窗。居中：按参与的 AI 数平分 5 小时（两款约 2h30m，三款约 1h40m）。")
+                                .help("每个 Cage Claude 账号单独参与。居中模式按参与窗口数平分 5 小时，4 个窗口的目标间隔为 1 小时 15 分钟。")
                             Spacer(minLength: 0)
                             Menu {
                                 Button {
@@ -208,7 +208,7 @@ struct FeatureControls: View {
                                     }
                                 }
                                 Divider()
-                                ForEach(Array(stride(from: 30, through: Int(s.crossMaxIntervalMinutes), by: 5)), id: \.self) { minutes in
+                                ForEach(Array(stride(from: min(30, Int(s.crossMaxIntervalMinutes)), through: Int(s.crossMaxIntervalMinutes), by: 5)), id: \.self) { minutes in
                                     Button {
                                         s.crossCentered = false
                                         s.crossIntervalMinutes = Double(minutes)
@@ -362,12 +362,11 @@ struct KeepaliveActivitySection: View {
     // 只在“被周限拦下”时给一行说明——否则用户会以为保活坏了。平时不占位。
     var blockedText: String? {
         if s.paused { return "已暂停（点“恢复”继续监控与续窗）" }
-        var who: [String] = []
-        if s.claudeAutoEnabled, s.claudeWeeklyBlocked { who.append("Claude") }
-        if s.codexAutoEnabled, s.codexWeeklyBlocked { who.append("Codex") }
-        if s.antigravityAutoEnabled, s.antigravityWeeklyBlocked { who.append("Antigravity Gemini") }
+        // 与交叉保活使用同一份判断：每个 Cage 账号单独列出。
+        let who = s.keepaliveMembers.filter(\.weeklyBlocked).map(\.title)
         guard !who.isEmpty else { return nil }
-        return "\(who.joined(separator: " / ")) 周限已用尽，暂不保活（周重置后自动恢复）"
+        let cross = s.crossKeepaliveEnabled ? "，也不计入交叉保活" : ""
+        return "\(who.joined(separator: " / ")) 周限已用尽，暂不保活\(cross)（周重置后自动恢复）"
     }
 
     var body: some View {
@@ -407,7 +406,7 @@ struct CrossKeepaliveTimingView: View {
                 Label("交叉保活", systemImage: "clock.arrow.2.circlepath")
                     .font(.caption.weight(.semibold))
                 Spacer(minLength: 4)
-                Text(s.crossCentered ? "居中 ≈\(Store.hhmm(s.crossCenterMinutes * 60))" : "间隔＞\(Int(s.effectiveCrossIntervalMinutes)) 分钟")
+                Text(s.crossCentered ? "居中 · \(s.crossParticipants.count) 个窗口 ≈\(Store.hhmm(s.crossCenterMinutes * 60))" : "间隔＞\(Int(s.effectiveCrossIntervalMinutes)) 分钟")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Text(s.crossStatus)

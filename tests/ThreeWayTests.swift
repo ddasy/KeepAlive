@@ -71,6 +71,7 @@ extension TestSuite {
         s.applyAntigravityResult(output: usage(geminiReset: nil, geminiUsed: 0, claudeReset: nil, geminiWeekly: 100),
                                  code: 0, timedOut: false)
         check(s.antigravityWeeklyBlocked && !s.antigravityIsDue, "Gemini weekly limit blocks keepalive")
+        check(s.antigravityFiveHourUsed == 100, "a used-up Gemini weekly limit fills its 5h bar until the weekly reset")
 
         // —— 三方交叉：居中按 100 分钟、以最近开窗的那一款为参照 ——
         s.antigravityAvailable = true
@@ -84,7 +85,20 @@ extension TestSuite {
         s.codexPrimaryReset = current.addingTimeInterval(4 * 3600)    // Codex 起点 1h 前（最近）
         s.lastFire = nil; s.codexLastFire = nil; s.antigravityLastFire = nil
         s.antigravityCrossWindowEnd = nil
-        check(s.crossParticipants == AIKind.allCases && s.crossCenterMinutes == 100, "three participants center at 100 minutes")
+        // Gemini 周限仍是 100%：Antigravity 不计入交叉保活，Claude 与 Codex 按两方居中。
+        check(s.antigravityWeeklyBlocked && s.keepaliveMembers.count == 3
+              && s.crossParticipants.map(\.id) == [.provider(.claude), .provider(.codex)]
+              && s.crossCenterMinutes == 150 && s.crossWaitUntil(.antigravity) == nil,
+              "a provider whose weekly limit is used up leaves cross keepalive")
+        check(s.antigravityPendingKeepalive(s.antigravityQuotas.first { $0.id == "gemini-5h" }!) == .at(s.now),
+              "an unstarted Gemini window shows an expected activation time instead of a reset placeholder")
+        s.applyAntigravityResult(output: usage(geminiReset: current.addingTimeInterval(3600), geminiUsed: 30, claudeReset: nil),
+                                 code: 0, timedOut: false)
+        s.antigravityCrossWindowEnd = nil
+        check(s.crossParticipants.map(\.id) == AIKind.allCases.map(CrossParticipant.ID.provider) && s.crossCenterMinutes == 100, "three participants center at 100 minutes")
+        check(s.antigravityPendingKeepalive(s.antigravityQuotas.first { $0.id == "gemini-5h" }!) == nil
+              && s.antigravityPendingKeepalive(s.antigravityQuotas.first { $0.id == "3p-5h" }!) == nil,
+              "an active Gemini window and the display-only Claude group keep their reset text")
         let wait = s.crossWaitUntil(.antigravity)!
         check(abs(wait.timeIntervalSince(current.addingTimeInterval(40 * 60))) < 2,
               "Antigravity waits 100 minutes after the most recent other window start")

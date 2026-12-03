@@ -17,7 +17,7 @@ extension Store {
         log("WARMUP: 首次启动 → 主动各跑一次 claude/codex，触发系统授权（钥匙串/文件访问），请在弹框点“始终允许”")
         Task { [weak self] in
             guard let self else { return }
-            if self.claudeAutoEnabled { await self.fire() }        // 触发 claude 读/写钥匙串 → 首次弹“始终允许”
+            if self.claudeSource == .local, self.claudeAutoEnabled { await self.fire() }        // 触发 claude 读/写钥匙串 → 首次弹“始终允许”
             if self.codexAutoEnabled { await self.fireCodex() }    // 首次跑一次 codex，确认登录态/授权可用
         }
     }
@@ -34,11 +34,13 @@ extension Store {
     // 限流期间交给 scheduleRefreshRetry 的定时器按退避自动重试；平时距上次查询不足 60 秒也跳过。
     func refreshOnPopoverOpen() {
         if !paused { refreshAntigravityUsage(minInterval: 60) }   // 与 Claude 限流无关，独立节流
-        if usageRateLimited {
+        if claudeSource == .cage {
+            if cageUsageQuery.map({ Date().timeIntervalSince($0) < 60 }) == true { return }
+        } else if usageRateLimited {
             log("AUTO-QUERY skip: usage 429 限流中，等定时重试")
             return
         }
-        if let last = lastUsageQuery, Date().timeIntervalSince(last) < 60 { return }
+        if claudeSource == .local, let last = lastUsageQuery, Date().timeIntervalSince(last) < 60 { return }
         Task { await refresh() }
     }
 

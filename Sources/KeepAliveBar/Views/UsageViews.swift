@@ -18,16 +18,31 @@ struct UsageSections: View {
                 if kind != order.first { Divider() }
                 VStack(alignment: .leading, spacing: 12) {
                     sectionHeader(kind, order: order)
-                    loginExpiryReminder(kind)
+                    if s.claudeSource == .local { loginExpiryReminder(kind) }
                     switch kind {
                     case .codex:
-                        codexRow("5 小时", s.codexPrimaryUsed, s.codexPrimaryReset, withDate: false, closed: s.codexWindowClosed)
+                        codexRow("5 小时", s.codexPrimaryUsed, s.codexPrimaryReset, withDate: false, closed: s.codexWindowClosed,
+                                 weeklyFull: s.codexWeeklyBlocked, weeklyReset: s.codexWeeklyReset,
+                                 pending: s.codexPendingKeepalive)
                         codexRow("周限", s.codexWeeklyUsed, s.codexWeeklyReset, withDate: true)
                     case .claude:
-                        usageRow("5小时", s.fivePct, s.fiveReset)
-                        usageRow("周限", s.sevenPct, s.sevenReset, weekly: true)
-                        if s.opusPct != nil { usageRow("周 · Opus", s.opusPct, s.opusReset, weekly: true) }
-                        if s.sonnetPct != nil { usageRow("周 · Sonnet", s.sonnetPct, s.sonnetReset, weekly: true) }
+                        if allowsReordering {
+                            Picker("Claude 配置来源", selection: Binding(get: { s.claudeSource }, set: s.selectClaudeSource)) {
+                                Text("本地配置").tag(ClaudeSource.local)
+                                Text("Cage 配置").tag(ClaudeSource.cage)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+                        if s.claudeSource == .cage {
+                            cageRows
+                        } else {
+                            usageRow("5小时", s.fivePct, s.fiveReset, weeklyFull: s.claudeWeeklyBlocked, weeklyReset: s.sevenReset,
+                                     pending: s.claudePendingKeepalive)
+                            usageRow("周限", s.sevenPct, s.sevenReset, weekly: true)
+                            if s.opusPct != nil { usageRow("周 · Opus", s.opusPct, s.opusReset, weekly: true) }
+                            if s.sonnetPct != nil { usageRow("周 · Sonnet", s.sonnetPct, s.sonnetReset, weekly: true) }
+                        }
                     case .antigravity:
                         AntigravityRows()
                     }
@@ -38,6 +53,46 @@ struct UsageSections: View {
         .onChange(of: s.automaticSorting) { _ in selectedKind = nil }
     }
 
+    @ViewBuilder private var cageRows: some View {
+        if let error = s.cageError {
+            Text(error).font(.caption).foregroundStyle(.orange)
+        } else if s.cageAccounts.isEmpty {
+            Text(s.cageRosterLoaded ? "Cage 中暂无账号" : (s.paused ? "已暂停查询" : "正在读取 Cage 账号…"))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        ForEach(s.cageAccounts) { row in
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(row.title).font(.subheadline.bold()).lineLimit(1).help(row.name ?? row.title)
+                    Spacer()
+                    if let deadline = s.cageLoginDeadlines[row.id] {
+                        Text("登录到期 \(s.localMDHM(deadline))")
+                            .font(.caption2)
+                            .foregroundStyle(LoginExpiry.needsReminder(deadline, now: s.now) ? Color.orange : Color.secondary)
+                            .fixedSize()
+                    }
+                }
+                let usage = s.cageUsage[row.id]
+                usageRow("5 小时", usage?.fivePct, usage?.fiveReset,
+                         weeklyFull: s.cageWeeklyBlocked(row.id), weeklyReset: usage?.sevenReset,
+                         pending: s.cagePendingKeepalive(row))
+                usageRow("周限", usage?.sevenPct, usage?.sevenReset, weekly: true)
+                if usage?.opusPct != nil { usageRow("周 · Opus", usage?.opusPct, usage?.opusReset, weekly: true) }
+                if usage?.sonnetPct != nil { usageRow("周 · Sonnet", usage?.sonnetPct, usage?.sonnetReset, weekly: true) }
+                if let error = s.cageErrors[row.id] {
+                    Text(error).font(.caption2).foregroundStyle(.orange)
+                } else if !row.ready {
+                    Text("Cage 账号尚未就绪").font(.caption2).foregroundStyle(.secondary)
+                } else if usage == nil {
+                    Text(s.paused ? "已暂停查询" : "正在查询额度…").font(.caption2).foregroundStyle(.secondary)
+                }
+                if let refreshed = usage?.refreshedAt {
+                    Text("查询于 \(s.localMDHM(refreshed))").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
     private func isReordering(_ kind: AIKind) -> Bool {
         allowsReordering && selectedKind == kind
     }
@@ -46,7 +101,9 @@ struct UsageSections: View {
     private func headerDetail(_ kind: AIKind) -> some View {
         switch kind {
         case .claude:
-            if let deadline = s.claudeLoginExpiresAt {
+            if s.claudeSource == .cage {
+                Text("Cage · \(s.cageAccounts.count) 个账号").font(.caption2).foregroundStyle(.secondary)
+            } else if let deadline = s.claudeLoginExpiresAt {
                 Text("登录到期 \(s.localMDHM(deadline))")
                     .font(.caption2)
                     .foregroundStyle(deadline <= s.now ? Color.red : (s.loginExpiryWarning ? Color.orange : Color.secondary))
@@ -120,8 +177,12 @@ struct UsageSections: View {
         .accessibilityLabel("将 \(kind.title)\(up ? "上移" : "下移")")
     }
 
+    // weeklyFull：周限已用尽，5 小时行按 100% 显示并说明周重置时刻（见 Store.fiveHourShown）。
+    // pending：窗口已到期，说明下一次保活（预计激活时间），代替「重置 —」。
     @ViewBuilder
-    func usageRow(_ title: String, _ pct: Double?, _ reset: Date?, weekly: Bool = false) -> some View {
+    func usageRow(_ title: String, _ used: Double?, _ reset: Date?, weekly: Bool = false,
+                  weeklyFull: Bool = false, weeklyReset: Date? = nil, pending: PendingKeepalive? = nil) -> some View {
+        let pct = Store.fiveHourShown(used, weeklyFull: weeklyFull)
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).font(.subheadline).bold()
@@ -130,7 +191,9 @@ struct UsageSections: View {
                     .font(.subheadline).foregroundStyle(sevColor(pct))
             }
             UsageBar(value: (pct ?? 0) / 100, color: sevColor(pct))
-            Text(weekly ? s.weeklyResetInfo(reset, s.now) : s.resetInfo(reset, s.now))
+            Text(weeklyFull ? s.weeklyFullInfo(weeklyReset)
+                 : pending.map(s.pendingKeepaliveInfo)
+                    ?? (weekly ? s.weeklyResetInfo(reset, s.now) : s.resetInfo(reset, s.now)))
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
@@ -139,18 +202,23 @@ struct UsageSections: View {
     // 口径与上面 Claude 的 usageRow 保持一致：数字＝已用，进度条＝已用比例。
     @ViewBuilder
     func codexRow(_ title: String, _ used: Double?, _ reset: Date?, withDate: Bool,
-                  closed: Bool = false) -> some View {
+                  closed: Bool = false, weeklyFull: Bool = false, weeklyReset: Date? = nil,
+                  pending: PendingKeepalive? = nil) -> some View {
         let rolledOff = reset.map { $0 <= s.now } ?? false
-        let usedNow = rolledOff ? 0 : (used ?? 0)
+        let usedNow = weeklyFull ? 100 : (rolledOff ? 0 : (used ?? 0))
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title).font(.subheadline).bold()
                 Spacer()
-                Text(used == nil ? "—" : "\(Int(usedNow.rounded()))%")
+                Text(used == nil && !weeklyFull ? "—" : "\(Int(usedNow.rounded()))%")
                     .font(.subheadline).foregroundStyle(sevColor(usedNow))
             }
             UsageBar(value: usedNow / 100, color: sevColor(usedNow))
-            if closed {
+            if weeklyFull {
+                Text(s.weeklyFullInfo(weeklyReset)).font(.caption2).foregroundStyle(.secondary)
+            } else if let pending {
+                Text(s.pendingKeepaliveInfo(pending)).font(.caption2).foregroundStyle(.secondary)
+            } else if closed {
                 // wham/usage 说得很明确：当前没有活动窗口（reset_at 还在随时间滚动）
                 Text("当前无活动窗口，下次保活将开启新窗口").font(.caption2).foregroundStyle(.secondary)
             } else if rolledOff {
@@ -194,23 +262,27 @@ struct AntigravityRows: View {
         }
     }
 
+    // 每组的 5 小时行跟随本组周限：周限用尽时按 100% 显示，直到周重置。
     private func row(_ quota: AntigravityQuota) -> some View {
         let rolledOff = quota.resetsAt.map { $0 <= s.now } ?? false
-        let used = rolledOff ? 0 : (quota.usedPercent ?? 0)
+        let weeklyFull = quota.window == .fiveHour && s.antigravityGroupWeeklyBlocked(quota.group)
+        let used = weeklyFull ? 100 : (rolledOff ? 0 : (quota.usedPercent ?? 0))
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(quota.window.label).font(.subheadline).bold()
                 Spacer()
-                Text(quota.usedPercent == nil ? "—" : "\(Int(used.rounded()))%")
+                Text(quota.usedPercent == nil && !weeklyFull ? "—" : "\(Int(used.rounded()))%")
                     .font(.subheadline).foregroundStyle(sevColor(used))
             }
             UsageBar(value: used / 100, color: sevColor(used))
-            Text(resetText(quota, rolledOff: rolledOff))
+            Text(resetText(quota, rolledOff: rolledOff, weeklyFull: weeklyFull))
                 .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
-    private func resetText(_ quota: AntigravityQuota, rolledOff: Bool) -> String {
+    private func resetText(_ quota: AntigravityQuota, rolledOff: Bool, weeklyFull: Bool) -> String {
+        if weeklyFull { return s.weeklyFullInfo(s.antigravityGroupWeeklyReset(quota.group)) }
+        if let pending = s.antigravityPendingKeepalive(quota) { return s.pendingKeepaliveInfo(pending) }
         guard let reset = quota.resetsAt else { return "尚未开始计时" }
         if rolledOff { return "已重置（等待下次查询）" }
         return quota.window == .fiveHour ? s.resetInfo(reset, s.now) : s.weeklyResetInfo(reset, s.now)

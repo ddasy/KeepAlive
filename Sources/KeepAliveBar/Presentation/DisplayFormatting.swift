@@ -53,7 +53,9 @@ extension Store {
     func fireResultText(_ kind: AIKind) -> String {
         let text: String, reset: Date?
         switch kind {
-        case .claude: text = lastFireResult; reset = lastFireResultReset
+        case .claude:
+            if claudeSource == .cage { return "" }
+            text = lastFireResult; reset = lastFireResultReset
         case .codex: text = codexLastFireResult; reset = codexLastFireResultReset
         case .antigravity: text = antigravityLastFireResult; reset = antigravityLastFireResultReset
         }
@@ -62,7 +64,7 @@ extension Store {
 
     func lastFireDate(_ kind: AIKind) -> Date? {
         switch kind {
-        case .claude: return lastFire
+        case .claude: return claudeSource == .cage ? cageAccounts.compactMap { cageHistory[$0.id]?.lastFire }.max() : lastFire
         case .codex: return codexLastFire
         case .antigravity: return antigravityLastFire
         }
@@ -92,6 +94,24 @@ extension Store {
         let rem = r.timeIntervalSince(now)
         return rem >= 0 ? "重置 \(localHM(r))（剩余时间 \(Store.dhm(rem))）"
                         : "重置 \(localHM(r))（已过 \(Store.dhm(-rem))）"
+    }
+
+    // 窗口到期后 5 小时行的说明（见 Store+Presentation 的 *PendingKeepalive）。
+    func pendingKeepaliveInfo(_ pending: PendingKeepalive) -> String {
+        switch pending {
+        case .off: return "当前无活动窗口（未开启自动保活）"
+        case .paused: return "当前无活动窗口（保活已暂停）"
+        case .running: return "正在保活，开启新窗口…"
+        case .at(let date):
+            let rem = date.timeIntervalSince(now)
+            return rem >= 60 ? "预计激活 \(localHM(date))（剩余时间 \(Store.dhm(rem))）" : "预计激活：即将开始保活"
+        }
+    }
+
+    // 周限用尽时 5 小时行的说明：5 小时按 100% 显示，直到周重置。
+    func weeklyFullInfo(_ weeklyReset: Date?) -> String {
+        guard let r = weeklyReset else { return "周限已用尽" }
+        return "周限已用尽，\(localMonthDayHM(r)) 周重置后恢复"
     }
 
     // 周限专用：重置往往在好几天后，只给 HH:mm 根本看不出是哪天 → 带上月日，例：重置8月5日 13:22（剩余3d 9h 42m）

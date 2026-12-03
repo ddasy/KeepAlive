@@ -2,6 +2,46 @@ import Foundation
 import AppKit
 
 extension TestSuite {
+    // 窗口到期后，5 小时行用“预计激活时间”代替「重置 —」，时刻与实际发送条件一致。
+    func testPendingKeepalive() {
+        let s = Store(preferences: defaults, monitoring: false)
+        let current = Date()
+        s.now = current
+        s.paused = false
+        s.claudeAutoEnabled = true
+        s.crossKeepaliveEnabled = false
+        check(s.claudePendingKeepalive == nil, "before the first reading the reset placeholder stays")
+        s.lastRefresh = current
+        s.windowEnd = current.addingTimeInterval(3600)
+        s.fiveReset = current.addingTimeInterval(3600)
+        check(s.claudePendingKeepalive == nil, "an active window keeps its reset time")
+        let ended = current.addingTimeInterval(-60)
+        s.windowEnd = ended
+        s.fiveReset = nil
+        let afterBuffer = ended.addingTimeInterval(s.bufferSec)
+        check(s.claudePendingKeepalive == .at(afterBuffer)
+              && s.pendingKeepaliveInfo(.at(afterBuffer)) == "预计激活：即将开始保活",
+              "a just-expired window activates after the 90-second buffer")
+        s.lastAttempt = current
+        let retry = current.addingTimeInterval(s.retryIntervalSec)
+        check(s.claudePendingKeepalive == .at(retry) && s.pendingKeepaliveInfo(.at(retry)).hasPrefix("预计激活 ")
+              && s.pendingKeepaliveInfo(.at(retry)).hasSuffix("（剩余时间 3m）"),
+              "a recent attempt moves the expected activation to the retry time")
+        s.lastAttempt = nil
+        s.paused = true
+        check(s.claudePendingKeepalive == .paused, "paused keepalive is stated instead of a time")
+        s.paused = false
+        s.claudeAutoEnabled = false
+        check(s.claudePendingKeepalive == .off && s.pendingKeepaliveInfo(.off) == "当前无活动窗口（未开启自动保活）",
+              "disabled keepalive is stated instead of a time")
+        s.codexAutoEnabled = true
+        s.codexWindowClosed = true
+        check(s.codexPendingKeepalive == .at(current), "a closed Codex window is about to be activated")
+        s.codexWindowClosed = false
+        s.codexPrimaryReset = current.addingTimeInterval(600)
+        check(s.codexPendingKeepalive == nil, "an active Codex window keeps its reset time")
+    }
+
     func testPresentation() {
         let image = MenuBarCountdown.label(icon: nil, iconKey: "test", title: "2h00m", clock: "14:08", percent: 50)!
         let same = MenuBarCountdown.label(icon: nil, iconKey: "test", title: "2h00m", clock: "14:08", percent: 50)!
@@ -46,6 +86,13 @@ extension TestSuite {
         check(Store(preferences: defaults, monitoring: false).automaticSorting, "automatic sorting preference persists")
         s.codexPrimaryUsed = 100
         check(!s.displayedCodexFirst, "usage update immediately changes displayed order")
+        s.codexPrimaryUsed = 30
+        s.codexWeeklyUsed = 100
+        s.codexWeeklyReset = base.addingTimeInterval(86400)
+        check(!s.displayedCodexFirst && s.weeklyFull(.codex), "a used-up weekly limit sorts Codex behind Claude")
+        s.codexWeeklyUsed = nil
+        s.codexWeeklyReset = nil
+        s.codexPrimaryUsed = 100
         s.automaticSorting = false
         check(!s.displayedCodexFirst, "disabling automatic sorting restores manual order")
         s.paused = false
@@ -74,9 +121,21 @@ extension TestSuite {
         s.codexPrimaryReset = base.addingTimeInterval(21 * 60)
         s.codexPrimaryUsed = nil
         check(s.menuUsagePercent == nil, "missing Codex usage leaves the countdown unfilled")
+        s.codexWeeklyUsed = 100
+        s.codexWeeklyReset = base.addingTimeInterval(86400)
+        check(s.menuUsagePercent == 100, "a used-up Codex weekly limit fills the 5h bar even without 5h data")
+        s.codexWeeklyUsed = nil
+        s.codexWeeklyReset = nil
         s.codexFirst = false
         s.fivePct = 42
         check(s.menuUsagePercent == 42, "Claude countdown fills with the Claude 5h usage")
+        s.sevenPct = 100
+        s.sevenReset = base.addingTimeInterval(86400)
+        check(s.menuUsagePercent == 100 && s.weeklyFull(.claude), "a used-up Claude weekly limit fills the 5h bar")
+        s.sevenReset = base.addingTimeInterval(-1)
+        check(s.menuUsagePercent == 42 && !s.weeklyFull(.claude), "the real 5h usage returns after the weekly reset")
+        s.sevenPct = nil
+        s.sevenReset = nil
         check(UsageSeverity.of(69.9) == .normal && UsageSeverity.of(70) == .warning
               && UsageSeverity.of(89.9) == .warning && UsageSeverity.of(90) == .critical
               && UsageSeverity.of(nil) == .unknown, "fill colour thresholds match the usage bars")

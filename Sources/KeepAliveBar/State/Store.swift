@@ -11,6 +11,52 @@ final class Store: ObservableObject {
     let preferences: UserDefaults
     let monitoringEnabled: Bool
 
+    @Published private(set) var claudeSource: ClaudeSource
+    let cage: CageServing
+    var cageRefreshTask: Task<Void, Never>?
+    var cageRefreshFull = false
+    @Published var cageAccounts: [CageAccount] = []
+    @Published var cageHistory: [String: CageHistory] { didSet { saveCageHistory() } }
+    @Published var cageUsage: [String: CageUsage] = [:]
+    @Published var cageErrors: [String: String] = [:]
+    @Published var cageLoginDeadlines: [String: Date] = [:]
+    @Published var cageError: String?
+    @Published var cageLoading = false
+    var cagePolledAt: Date?
+    var cageUsageQuery: Date?
+    var cageLoginChecked: [String: Date] = [:]
+    var cageWeeklyRecheckAt: [String: Date] = [:]
+    var cageRosterLoaded = false
+    var cageAnchorsSettled = false   // 本来源下第一轮 Cage 额度读取已结束（成功或失败）
+    var cageConfirmDelays: [UInt64] = [5, 10, 20, 30, 60]   // 发送后回读新窗口的间隔（秒），与直连保活一致
+    @Published var cageKeepaliveID: String?   // 正在确认并保活的 Cage 账号，卡片据此显示“正在保活”
+    var claudeGeneration = 0
+
+    func selectClaudeSource(_ source: ClaudeSource) {
+        guard source != claudeSource else { return }
+        claudeGeneration += 1
+        claudeSource = source
+        preferences.set(source.rawValue, forKey: "claudeSource")
+        cancelRefreshRetry()
+        refreshRetryFailures = 0
+        lastCrossWaitLog.removeAll()
+        cagePolledAt = nil
+        cageUsageQuery = nil
+        cageRosterLoaded = false
+        cageAnchorsSettled = false
+        cageError = nil
+        cageErrors.removeAll()
+        cageUsage.removeAll()
+        cageWeeklyRecheckAt.removeAll()
+        cageLoginDeadlines.removeAll()
+        cageLoginChecked.removeAll()
+        cageAccounts.removeAll()
+        lastUsageQuery = nil
+        guard monitoringEnabled else { return }
+        refreshLoginExpiryIfNeeded()
+        Task { await refresh() }
+    }
+
     @Published var fivePct: Double?
     @Published var fiveReset: Date?       // 接口原始 five_hour.resets_at（窗口过期后可能为 null → nil）
     // windowEnd：我们信任并倒计时的“当前 5h 窗口结束时刻”。只要服务端返回未来的 five_hour.resets_at
@@ -207,6 +253,7 @@ final class Store: ObservableObject {
     var lastCodexPoll: Date?
     var codexUsageSourceLoggedAt: Date?   // "退回 rollout" 提示的节流时刻（每小时最多一条）
     var codexActing = false
+    var codexUsageReadOnce = false   // 本次启动后 Codex 额度已读过一次（成功或失败），见 awaitingCrossUsage
     var refreshRetryTask: Task<Void, Never>?
     var refreshRetryFailures = 0     // 连续失败次数 → scheduleRefreshRetry 的指数退避指数（成功即清零）
     var usageRateLimited = false     // 上一次 usage GET 是 429 → 打开弹窗不再自动查询，交给退避定时器（拿到 200 清掉）
@@ -252,7 +299,17 @@ final class Store: ObservableObject {
         return directory
     }
 
-    init(preferences: UserDefaults = .standard, monitoring: Bool = true) {
+    init(preferences: UserDefaults = .standard, monitoring: Bool = true, cage: CageServing = CageClient()) {
+        self.cage = cage
+        self.claudeSource = ClaudeSource(rawValue: preferences.string(forKey: "claudeSource") ?? "") ?? .local
+        // 旧版把 Cage 缓存里表示“窗口未开始”的 resets_at=0 存成了 1970 年的窗口末尾，读入时丢弃。
+        self.cageHistory = (preferences.data(forKey: "cageHistory").flatMap {
+            try? JSONDecoder().decode([String: CageHistory].self, from: $0)
+        } ?? [:]).mapValues { history in
+            var history = history
+            if let end = history.windowEnd, end.timeIntervalSince1970 <= 0 { history.windowEnd = nil }
+            return history
+        }
         self.preferences = preferences
         self.monitoringEnabled = monitoring
         let legacyCodexFirst = preferences.bool(forKey: "codexFirst")
@@ -319,8 +376,8 @@ final class Store: ObservableObject {
         guard monitoring else { return } // 测试仅恢复状态，不启动网络、定时器或授权预热
         refreshLoginExpiryIfNeeded()
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        let needsBootstrap = windowEnd == nil
-        log("APP start (claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) antigravityAuto=\(antigravityAutoEnabled) paused=\(paused) restoredWindowEnd=\(fmt(windowEnd))) — \(needsBootstrap ? "无窗口时间，立即拉取" : "5 分钟后首次拉取")")
+        let needsBootstrap = claudeSource == .cage || windowEnd == nil
+        log("APP start (Claude=\(claudeSource.rawValue) claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) antigravityAuto=\(antigravityAutoEnabled) paused=\(paused)) — \(needsBootstrap ? "立即拉取" : "5 分钟后首次拉取")")
         Task {
             // 有持久化时间时延续原来的 5 分钟启动缓冲；没有时间（菜单栏会显示“–”）则立即恢复状态。
             if !needsBootstrap {

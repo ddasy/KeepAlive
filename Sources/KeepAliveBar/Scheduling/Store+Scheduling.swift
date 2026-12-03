@@ -1,17 +1,71 @@
 import Foundation
 
-extension Store {
-    func autoEnabled(_ kind: AIKind) -> Bool {
-        switch kind {
-        case .claude: return claudeAutoEnabled
-        case .codex: return codexAutoEnabled
-        case .antigravity: return antigravityAutoEnabled
+struct CrossParticipant {
+    enum ID: Hashable {
+        case provider(AIKind)
+        case cage(String)
+    }
+    let id: ID
+    let title: String
+    let dueEnd: Date?
+    let anchor: Date?
+    let lastFire: Date?
+    let lastAttempt: Date?
+    let isDue: Bool
+    let weeklyBlocked: Bool
+
+    var windowStart: Date? {
+        if let anchor, !(lastFire.map { $0 > anchor } ?? false) {
+            return anchor.addingTimeInterval(-CrossKeepalivePolicy.window)
         }
+        return lastFire
     }
 
-    // 参与交叉保活的 AI：开启了保活的那几款（Antigravity 还要求本机有 agy）。至少两款时交叉生效。
-    var crossParticipants: [AIKind] {
-        AIKind.allCases.filter { autoEnabled($0) && ($0 != .antigravity || antigravityAvailable) }
+    var gridAnchor: Date? {
+        switch id {
+        case .provider(.claude), .cage: return anchor
+        default: return nil
+        }
+    }
+}
+
+extension Store {
+    // 交叉保活只排列还能续窗的窗口：周限已用尽的一方（每个 Cage 账号单独判断）暂不计入参与数，
+    // 也不作为其他方的等待参照；越过周重置时刻后自动重新加入。
+    var crossParticipants: [CrossParticipant] { keepaliveMembers.filter { !$0.weeklyBlocked } }
+
+    // 开启了保活的全部窗口，含周限已用尽的一方。
+    var keepaliveMembers: [CrossParticipant] {
+        var members: [CrossParticipant] = []
+        if claudeAutoEnabled {
+            if claudeSource == .cage {
+                for row in readyCageAccounts {
+                    let history = cageHistory[row.id]
+                    let title = row.number.map { String(format: "Claude #%02d", $0) } ?? row.title
+                    members.append(.init(id: .cage(row.id), title: title, dueEnd: history?.windowEnd,
+                                         anchor: history?.windowEnd,
+                                         lastFire: history?.lastFire, lastAttempt: history?.lastAttempt,
+                                         isDue: cageIsDue(row.id), weeklyBlocked: cageWeeklyBlocked(row.id)))
+                }
+            } else {
+                members.append(.init(id: .provider(.claude), title: AIKind.claude.title, dueEnd: windowEnd,
+                                     anchor: windowEnd, lastFire: lastFire, lastAttempt: lastAttempt,
+                                     isDue: claudeIsDue, weeklyBlocked: claudeWeeklyBlocked))
+            }
+        }
+        if codexAutoEnabled {
+            members.append(.init(id: .provider(.codex), title: AIKind.codex.title,
+                                 dueEnd: codexPrimaryReset ?? codexCrossWindowEnd, anchor: codexCrossWindowEnd,
+                                 lastFire: codexLastFire, lastAttempt: codexLastAttempt,
+                                 isDue: codexIsDue, weeklyBlocked: codexWeeklyBlocked))
+        }
+        if antigravityAutoEnabled && antigravityAvailable {
+            members.append(.init(id: .provider(.antigravity), title: AIKind.antigravity.title,
+                                 dueEnd: antigravityWindowEnd ?? antigravityCrossWindowEnd, anchor: antigravityCrossWindowEnd,
+                                 lastFire: antigravityLastFire, lastAttempt: antigravityLastAttempt,
+                                 isDue: antigravityIsDue, weeklyBlocked: antigravityWeeklyBlocked))
+        }
+        return members
     }
     var crossActive: Bool { crossKeepaliveEnabled && !paused && crossParticipants.count >= 2 }
     var crossSpacingParticipants: Int { max(2, crossParticipants.count) }
@@ -27,7 +81,8 @@ extension Store {
     }
 
     var claudeIsDue: Bool {
-        windowEnd.map { Date().timeIntervalSince($0) >= bufferSec } ?? (lastRefresh != nil && fiveReset == nil)
+        if claudeSource == .cage { return cageCandidate != nil }
+        return windowEnd.map { Date().timeIntervalSince($0) >= bufferSec } ?? (lastRefresh != nil && fiveReset == nil)
     }
     var codexIsDue: Bool {
         codexWindowClosed || (codexPrimaryReset.map { Date().timeIntervalSince($0) >= codexBufferSec } ?? false)
@@ -40,47 +95,35 @@ extension Store {
         }
     }
 
-    func crossWindowStart(_ kind: AIKind) -> Date? {
-        // 重置时间减 5h 是服务端周期起点；只在没有真值时用成功发送时间兜底。
-        let end: Date?, fire: Date?
-        switch kind {
-        case .claude: end = windowEnd; fire = lastFire
-        case .codex: end = codexCrossWindowEnd; fire = codexLastFire
-        case .antigravity: end = antigravityCrossWindowEnd; fire = antigravityLastFire
+    private func crossID(_ kind: AIKind, cageAccount: CageAccount?) -> CrossParticipant.ID? {
+        if kind == .claude && claudeSource == .cage {
+            return (cageAccount ?? cageCandidate).map { .cage($0.id) }
         }
-        if let end, !(fire.map { $0 > end } ?? false) {
-            return end.addingTimeInterval(-CrossKeepalivePolicy.window)
-        } else {
-            return fire
-        }
+        return .provider(kind)
     }
 
-    // 以其他参与者中最新的窗口起点为参照：两款时就是“对方”，三款时最近开窗的那一个约束最紧。
-    func crossWaitUntil(_ kind: AIKind) -> Date? {
-        guard crossActive, crossParticipants.contains(kind) else { return nil }
-        let now = Date()
-        let otherStart = crossParticipants.filter { $0 != kind }.compactMap(crossWindowStart).max()
+    private func waitUntil(_ member: CrossParticipant, among members: [CrossParticipant]) -> Date? {
+        let otherStarts = members.filter { $0.id != member.id }.compactMap(\.windowStart)
         if crossCentered {
             return CrossKeepalivePolicy.centeredDeferredUntil(
-                now: now,
-                otherStart: otherStart,
-                // Claude 侧服务端会把开火时刻向下取整到半小时网格；居中模式取最近网格，
-                // 已经过了该网格时则立即开火，避免稳态每轮白等 30 分钟。
-                gridAnchor: kind == .claude ? windowEnd : nil,
-                spacingMinutes: crossCenterMinutes)
+                now: Date(), otherStarts: otherStarts, gridAnchor: member.gridAnchor,
+                spacingMinutes: CrossKeepalivePolicy.centerSpacingMinutes(participants: members.count))
         }
-        return CrossKeepalivePolicy.deferredUntil(
-            now: now,
-            otherStart: otherStart,
-            minutes: effectiveCrossIntervalMinutes,
-            // Claude 侧按服务端网格对齐等待目标，否则开火时刻被向下取整、实际起点差恒小于阈值
-            //（实测卡死在 1h50m）。Codex/Antigravity 的窗口起点等于开火时刻，无需对齐。
-            gridAnchor: kind == .claude ? windowEnd : nil)
+        return CrossKeepalivePolicy.deferredUntil(now: Date(), otherStart: otherStarts.max(),
+            minutes: crossIntervalMinutes, gridAnchor: member.gridAnchor, participants: members.count)
     }
 
-    func crossAllowsFire(_ kind: AIKind) -> Bool {
-        guard let until = crossWaitUntil(kind) else { return true }
-        let who = kind.title
+    func crossWaitUntil(_ kind: AIKind, cageAccount: CageAccount? = nil) -> Date? {
+        guard crossKeepaliveEnabled, !paused else { return nil }
+        let members = crossParticipants
+        guard members.count >= 2, let id = crossID(kind, cageAccount: cageAccount),
+              let member = members.first(where: { $0.id == id }) else { return nil }
+        return waitUntil(member, among: members)
+    }
+
+    func crossAllowsFire(_ kind: AIKind, cageAccount: CageAccount? = nil) -> Bool {
+        guard let until = crossWaitUntil(kind, cageAccount: cageAccount) else { return true }
+        let who = cageAccount?.title ?? kind.title
         if lastCrossWaitLog[who] != until {
             lastCrossWaitLog[who] = until
             let spacing = crossCentered
@@ -91,53 +134,29 @@ extension Store {
         return false
     }
 
-    private func lastKeepaliveAttempt(_ kind: AIKind) -> Date? {
-        switch kind {
-        case .claude: return lastAttempt
-        case .codex: return codexLastAttempt
-        case .antigravity: return antigravityLastAttempt
+    func crossYieldsPriority(_ kind: AIKind, cageAccount: CageAccount? = nil) -> Bool {
+        guard crossKeepaliveEnabled, !paused else { return false }
+        let members = crossParticipants
+        guard members.count >= 2, let id = crossID(kind, cageAccount: cageAccount),
+              members.contains(where: { $0.id == id && $0.isDue }) else { return false }
+        let candidates = members.filter { member in
+            if member.id == id { return true }
+            guard member.isDue, waitUntil(member, among: members) == nil else { return false }
+            return member.lastAttempt.map { Date().timeIntervalSince($0) >= retryIntervalSec } ?? true
         }
-    }
-
-    func weeklyBlocked(_ kind: AIKind) -> Bool {
-        switch kind {
-        case .claude: return claudeWeeklyBlocked
-        case .codex: return codexWeeklyBlocked
-        case .antigravity: return antigravityWeeklyBlocked
-        }
-    }
-
-    private func crossDueEnd(_ kind: AIKind) -> Date? {
-        switch kind {
-        case .claude: return windowEnd
-        case .codex: return codexPrimaryReset ?? codexCrossWindowEnd
-        case .antigravity: return antigravityWindowEnd ?? antigravityCrossWindowEnd
-        }
-    }
-
-    // 多款同时到期：先到期者先开火，其余让行。失败重试中、周限已满的一方不占优先权，避免别人一直饿死。
-    func crossYieldsPriority(_ kind: AIKind) -> Bool {
-        guard crossActive, crossParticipants.contains(kind), isDue(kind) else { return false }
-        let rivals = crossParticipants.filter { other in
-            guard other != kind, isDue(other), !weeklyBlocked(other) else { return false }
-            if let attempt = lastKeepaliveAttempt(other), Date().timeIntervalSince(attempt) < retryIntervalSec { return false }
-            return true
-        }
-        guard !rivals.isEmpty else { return false }
-        let candidates = AIKind.allCases.filter { $0 == kind || rivals.contains($0) }
-        return CrossKeepalivePolicy.firstDue(candidates.map { ($0, crossDueEnd($0)) }) != kind
+        return CrossKeepalivePolicy.firstDue(candidates, end: \.dueEnd)?.id != id
     }
 
     var crossStatus: String {
         if paused { return "已暂停交叉调度" }
         let participants = crossParticipants
-        if participants.count < 2 { return "至少开启两款 AI 的保活后生效" }
-        for kind in participants where isDue(kind) {
-            if let until = crossWaitUntil(kind) {
+        if participants.count < 2 { return "至少两个保活窗口参与后生效" }
+        for kind in participants where kind.isDue {
+            if let until = waitUntil(kind, among: participants) {
                 return "\(kind.title) 交叉等待至 \(localMDHM(until))"
             }
         }
-        let starts = participants.compactMap { kind in crossWindowStart(kind).map { (kind, $0) } }
+        let starts = participants.compactMap { kind in kind.windowStart.map { (kind, $0) } }
         guard starts.count == participants.count else { return "当前实际间隔：暂无数据" }
         if starts.count == 2 {
             return "当前实际间隔：\(Store.dhm(abs(starts[0].1.timeIntervalSince(starts[1].1))))"
@@ -170,6 +189,10 @@ extension Store {
         // 到期判断用本地快照（maybeActAntigravity），真正开火前会再查一次确认。
         if monitoringEnabled {
             refreshAntigravityUsage(minInterval: antigravityAutoEnabled ? antigravityKeepalivePollSec : antigravityPollIntervalSec)
+        }
+        if claudeSource == .cage, !crossRefreshing, !cageLoading, !acting,
+           cagePolledAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true {
+            Task { await refreshCageAccounts(discoverOnly: true) }
         }
         maybeActAntigravity()
         maybeAct()     // 只有到点了才会去联网确认并续窗
@@ -205,13 +228,16 @@ extension Store {
         guard let r = reset else { return true }
         return r.timeIntervalSince(now) > 0
     }
-    var claudeWeeklyBlocked: Bool { Store.weeklyBlocked(sevenPct, sevenReset, now) }
+    var claudeWeeklyBlocked: Bool {
+        if claudeSource == .local { return Store.weeklyBlocked(sevenPct, sevenReset, now) }
+        return !readyCageAccounts.isEmpty && readyCageAccounts.allSatisfy { cageWeeklyBlocked($0.id) }
+    }
     var codexWeeklyBlocked: Bool { Store.weeklyBlocked(codexWeeklyUsed, codexWeeklyReset, now) }
 
     // 接口查询成功但没有活动 5h 窗口、且本地也没有可恢复的 windowEnd：
     // 用一条 Haiku 消息激活窗口。lastAttempt/lastFire 防止接口数据传播延迟造成重复发送。
     func maybeBootstrapMissingWindow() {
-        guard claudeAutoEnabled, !paused, windowEnd == nil, !anyKeepaliveActing else { return }
+        guard claudeSource == .local, claudeAutoEnabled, !paused, windowEnd == nil, !anyKeepaliveActing else { return }
         guard !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return }
         if claudeWeeklyBlocked {
             log("BOOTSTRAP skip: Claude 周限 \(pctStr(sevenPct)) 已用尽（重置 \(fmt(sevenReset))）")
@@ -228,6 +254,7 @@ extension Store {
     // 用粘滞的 windowEnd 而非原始 fiveReset：即使接口在过期后把 resets_at 变 null / 未来，
     // windowEnd 仍指向旧窗口末尾（已过去）→ 能持续触发续窗与退避重试，不会像旧代码那样卡死。
     func maybeAct() {
+        if claudeSource == .cage { maybeActCage(); return }
         guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !crossRefreshing else { return }
         let now = Date()
         // 距上次“尝试”不足 retryIntervalSec 则不动（失败/未续窗时按此退避重试）
@@ -247,6 +274,8 @@ extension Store {
     // 这只可能是用户自己开了新窗、或我们上次 fire 已成功。此时无需再发。
     // 否则 windowEnd 仍是过去（旧窗口已关且没新窗口）→ 续窗。这样不依赖 is_active，也不会误判活动期。
     func handleWindowClosed() async {
+        guard claudeSource == .local else { return }
+        let generation = claudeGeneration
         guard claudeAutoEnabled, !paused, !anyKeepaliveActing else { return }
         acting = true
         defer { acting = false }
@@ -255,7 +284,9 @@ extension Store {
             log("WINDOW CLOSED but 代理未开启 → 跳过续窗，稍后重试")
             return
         }
+        guard generation == claudeGeneration else { return }
         await refresh()   // 到点时联网取最新状态（会按需更新 windowEnd）
+        guard generation == claudeGeneration else { return }
         if let end = windowEnd, end.timeIntervalSince(Date()) > bufferSec {
             log("窗口已（重新）激活 windowEnd=\(fmt(end)) util=\(pctStr(fivePct)) → 跳过续窗")
             return                                     // 已有活动新窗口（用户已开 / 上次 fire 已成功）

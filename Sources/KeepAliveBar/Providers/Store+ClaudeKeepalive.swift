@@ -2,7 +2,7 @@ import Foundation
 
 extension Store {
     func fire() async {
-        guard claudeAutoEnabled, !paused, !busyFiring, !codexActing, !antigravityActing,
+        guard claudeSource == .local, claudeAutoEnabled, !paused, !busyFiring, !codexActing, !antigravityActing,
               !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return }
         busyFiring = true
         defer { busyFiring = false }
@@ -21,7 +21,9 @@ extension Store {
     // 要手动退回旧写法：UserDefaults 的 directFire 设为 false（显式开关，不是自动降级）。
     func fireDirect() async -> Bool {
         // 与 refresh() 同样的策略：只用钥匙串里最新的可用 token，有 claude 进程时等它换，别发一发注定 401 的请求。
+        let generation = claudeGeneration
         let usable = await usableClaudeToken()
+        guard generation == claudeGeneration, !paused, claudeAutoEnabled else { return false }
         let cred = usable.cred
         guard let tok = usable.token else {
             let mins = Int(retryIntervalSec / 60)
@@ -72,7 +74,9 @@ extension Store {
         var end: Date?
         for wait in [5, 10, 20, 30, 60] as [UInt64] {
             try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+            guard generation == claudeGeneration, !paused else { return false }
             await refresh()
+            guard generation == claudeGeneration else { return false }
             if let e = windowEnd, e.timeIntervalSinceNow > 0 { end = e; break }
         }
         guard let end else {

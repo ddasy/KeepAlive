@@ -9,6 +9,7 @@ extension Store {
     // “上次 fire + 5h”（可能远在过去）→ 保活提前开火、每 3 分钟撞一次 429，直到真实重置时刻。
     // 所以这里取多条候选行、丢掉两个桶全空的，再按时间戳分别挑最新的 5h / 周窗口。
     func readCodexUsage() async {
+        defer { codexUsageReadOnce = true }
         if directFireEnabled, await readCodexUsageRemote() { return }
         if directFireEnabled {
             // wham/usage 不可达（离线/代理未开/登录态失效）→ 退回扫本地 rollout。

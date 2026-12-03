@@ -73,6 +73,20 @@ extension TestSuite {
         s.sevenPct = 100
         s.sevenReset = current.addingTimeInterval(86400)
         check(!s.crossYieldsPriority(.codex), "weekly-blocked counterpart cannot starve Codex")
+        let gate = Store(preferences: defaults, monitoring: false)
+        gate.crossKeepaliveEnabled = true
+        gate.codexAutoEnabled = true
+        gate.antigravityAvailable = true
+        gate.antigravityAutoEnabled = true
+        check(gate.awaitingCrossUsage && gate.anyKeepaliveActing, "keepalive waits for the first Codex reading after launch")
+        gate.codexUsageReadOnce = true
+        check(gate.awaitingCrossUsage, "keepalive waits for the first Antigravity reading after launch")
+        gate.applyAntigravityResult(output: "", code: 1, timedOut: false)
+        check(!gate.awaitingCrossUsage, "a failed first reading also releases the gate")
+        gate.antigravityAutoEnabled = false
+        gate.codexAutoEnabled = false
+        check(s.crossParticipants.map(\.id) == [.provider(.codex)] && !s.crossActive && s.crossWaitUntil(.codex) == nil,
+              "Claude with its weekly limit used up leaves cross keepalive until the weekly reset")
         s.sevenPct = 0
         s.lastFire = current // newly successful CLI fire, server snapshot not yet updated
         check(s.crossWaitUntil(.codex) != nil, "new successful fire supersedes obsolete window")

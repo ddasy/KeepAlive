@@ -47,11 +47,18 @@
 
 - `Domain/AIKind.swift` 定义 Claude / Codex / Antigravity。显示顺序存为 `aiOrder`（旧 `codexFirst` 自动迁移；`codexFirst`、`swapDisplayedOrder` 保留为兼容接口）。
 - 自动排序 `AutomaticOrder.order` 用两两规则做稳定插入排序，两款时与原规则逐字一致。
-- 交叉保活的参与者是开启了保活的 AI（至少两款才生效）。每款以其他参与者中最新的窗口起点为参照。居中间隔 = 5 小时 ÷ 参与数（两款 150 分钟、三款 100 分钟）；阈值上限两款 145、三款 95 分钟，保存值不变，只按上限生效。同时到期时由 `CrossKeepalivePolicy.firstDue` 决定谁先开火。
+- 交叉保活的参与者（`crossParticipants`）是开启了保活、且周限未用尽的窗口，每个 Cage 账号单独计算，至少两个才生效。周限用尽的一方不计入参与数，也不作为其他方的参照，越过周重置时刻后自动重新加入；`keepaliveMembers` 保留包含它们在内的全部窗口，供界面提示。显示上，周限用尽的 5 小时用量按 100% 处理（`Store.fiveHourShown` / `weeklyFull`，Antigravity 按组判断），覆盖卡片、菜单栏填充和自动排序；保活判断仍读原始数据。5 小时窗口到期（或尚未开始）时，卡片用 `PendingKeepalive`（`*PendingKeepalive`，见 `Store+Presentation.swift`）代替「重置 —」：预计激活时间取到期后的缓冲、失败退避、交叉保活等待中最晚的一个，另有正在保活 / 已暂停 / 未开启三种说明。每款以其他参与者中最新的窗口起点为参照；居中模式还按每方每 5 小时续窗一次推算其下一轮起点，目标与之相距不到半个间隔时顺延一个间隔（`CrossKeepalivePolicy.centeredDeferredUntil(otherStarts:)`），逾期超过一个间隔未续窗的一方不参与占位判断。居中间隔 = 5 小时 ÷ 参与数（两款 150 分钟、三款 100 分钟）；阈值上限两款 145、三款 95 分钟，保存值不变，只按上限生效。同时到期时由 `CrossKeepalivePolicy.firstDue` 决定谁先开火。
 - Antigravity 额度来自 `agy -p "/usage" --output-format json`（只读，不耗额度）。显示所有组；**只有 Gemini 组参与保活**、倒计时、排序和交叉调度（`AntigravityUsage.keepaliveModel`），Claude 组只显示。
 - Antigravity 保活：先重新查询确认，再对 5h 窗口未开始或已到期的 Gemini 组运行 `agy -p "Reply OK" --model gemini-3.8-flash-low`，删除产生的会话，最后回读额度确认新窗口。子进程走 `Shell.runDisclaimedToFile`（临时目录、钥匙串责任脱钩、超时强杀）。
 - 额度查询：开启保活时每 5 分钟、否则每 10 分钟；打开弹窗距上次超过 60 秒也查；手动「刷新」立即查；暂停时不查。本机没有 `agy` 时 Antigravity 整体隐藏。
 - reset_time 为 1970 纪元表示窗口尚未开始计时。
+
+## Claude 配置来源：Cage
+
+- Cage 模式下，每个已就绪的 Cage 账号都是一个独立的 Claude 环境，各自运行与本地相同的流程：读额度 → 粘滞的 `windowEnd` → 到期后先联网确认 → 发送 → 回读确认新窗口。逻辑在 `Providers/Store+Cage.swift`，按账号保存 `cageHistory`（持久化）和 `cageUsage`（最新读数）。
+- Cage 只承担两件事（`Infrastructure/CageClient.swift`）：只读的账号列表 `cage agent call claude-accounts.get`，以及进入账号环境的入口 `cage account run <id> -- …`。后者会进入该账号的网络命名空间、时区和 `CLAUDE_CONFIG_DIR`。
+- 额度由账号环境里的 Claude Code 读取：`-p --input-format stream-json` 加 `get_usage` 控制请求，不调用模型，返回的 `rate_limits` 就是 `/api/oauth/usage` 的响应体，直接用 `UsageResponse` 解码。不要改回 `claude-accounts.change` 或 Cage 的 `quota` 字段：那是 Cage 自己的缓存，可能是旧数据，过期窗口还会被丢弃。
+- 不要把 Cage 账号的 token 读到 Mac 上、由本机发请求：那样会绕开该账号自己的出口节点。token 由 CLI 在环境内自行刷新。
 
 ## 构建与测试
 

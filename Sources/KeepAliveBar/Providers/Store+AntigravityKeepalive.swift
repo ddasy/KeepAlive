@@ -1,7 +1,18 @@
 import Foundation
 
 extension Store {
-    var anyKeepaliveActing: Bool { acting || busyFiring || codexActing || antigravityActing }
+    var anyKeepaliveActing: Bool {
+        acting || busyFiring || codexActing || antigravityActing || awaitingCageAnchors || awaitingCrossUsage
+    }
+
+    // 交叉保活按周限决定参与方（见 crossParticipants），所以要先知道各方周限：启动后，开启保活的
+    // Codex / Antigravity 读完第一次额度（成功或失败均可）之前谁都不发送，免得周限未知时按多一方的间隔提前开火。
+    // Cage 账号由 awaitingCageAnchors 把关；本地 Claude 在发送前会先联网刷新。
+    var awaitingCrossUsage: Bool {
+        guard crossKeepaliveEnabled, !paused else { return false }
+        if codexAutoEnabled && !codexUsageReadOnce { return true }
+        return antigravityAutoEnabled && antigravityAvailable && antigravityQueriedAt == nil && antigravityError == nil
+    }
 
     // 由 tick 和每次额度查询后调用。纯本地判断：依据最近的额度快照，有组的 5h 窗口未开始或已到期才动手。
     func maybeActAntigravity() {
