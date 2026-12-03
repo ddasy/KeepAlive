@@ -56,7 +56,15 @@
 ## Claude 配置来源：Cage
 
 - Cage 模式下，每个已就绪的 Cage 账号都是一个独立的 Claude 环境，各自运行与本地相同的流程：读额度 → 粘滞的 `windowEnd` → 到期后先联网确认 → 发送 → 回读确认新窗口。逻辑在 `Providers/Store+Cage.swift`，按账号保存 `cageHistory`（持久化）和 `cageUsage`（最新读数）。
-- Cage 只承担两件事（`Infrastructure/CageClient.swift`）：只读的账号列表 `cage agent call claude-accounts.get`，以及进入账号环境的入口 `cage account run <id> -- …`。后者会进入该账号的网络命名空间、时区和 `CLAUDE_CONFIG_DIR`。
+- Cage 只承担三件事（`Infrastructure/CageClient.swift`）：只读的账号列表 `cage agent call claude-accounts.get`、只读的环境状态 `cage agent call status`，以及进入账号环境的入口 `cage account run <id> -- …`。后者会进入该账号的网络命名空间、时区和 `CLAUDE_CONFIG_DIR`。
+- **`cage account run` 是项目命令，会把调用时的工作目录共享进虚拟机**：写入 `~/.claude-cage/projects.json`，并为它单独保留一条 SSH 连接承载 sshfs 挂载，不会自动撤销。v1.3.0 每次调用都在一个新的临时目录里执行，一小时内积累了 37 个共享，最终导致 Cage 的 SSH 通道中断、外网被关闭。现在的约束：
+  - 每个账号固定使用 `~/.local/state/keepalivebar/cage/account-<id>`（权限 0700，保持为空）。同一账号的所有命令复用这一个目录，账号之间互不共用，Cage 里每个账号最多一条共享。管理命令（`agent call`）不共享目录，固定使用 `…/cage/agent`。
+  - 路径不能含空格、引号、反斜杠或控制字符，否则 Cage 拒绝共享，所以不放在 `Application Support` 下。账号 ID 不是纯字母数字时，用哈希作目录名。
+  - 目录在命令前后都会清空，但目录本身保留：删掉会让 Cage 留下一条指向不存在路径的登记。输入/输出文件放在 `$TMPDIR/KeepAliveCage-*`，用完即删；因退出 App 中断而残留的，在首次调用时及之后每小时清理一次（只清超过 10 分钟的）。
+  - 不要改回每次调用新建目录，也不要用家目录、项目目录或任何会变化的目录作工作目录。
+- 所有 Cage 命令全局串行（`CageCommandGate`），每条命令在独立进程组里运行：超时先对整组发 SIGTERM（cage 会收尾虚拟机里的会话），宽限 5 秒后再 SIGKILL；App 退出（含 `pkill` 的 SIGTERM）时结束仍在运行的命令组。
+- 环境熔断：启动、切换到 Cage，或任何一条 Cage 命令失败/超时后，下一条账号命令前先查 `cage agent call status`。环境未就绪、外网未放行或已暂停时，不再执行任何账号命令，只在弹窗里提示；每分钟的账号发现只查只读状态，就绪后当轮读取全部账号，不必等 `scheduleRefreshRetry` 的退避；到期续窗顺延一个重试间隔。单个账号自身的失败（环境正常）不影响其他账号。
+- 登录有效期（`auth status`）每个账号每 6 小时查一次（`cageLoginCheckInterval`）。
 - 额度由账号环境里的 Claude Code 读取：`-p --input-format stream-json` 加 `get_usage` 控制请求，不调用模型，返回的 `rate_limits` 就是 `/api/oauth/usage` 的响应体，直接用 `UsageResponse` 解码。不要改回 `claude-accounts.change` 或 Cage 的 `quota` 字段：那是 Cage 自己的缓存，可能是旧数据，过期窗口还会被丢弃。
 - 不要把 Cage 账号的 token 读到 Mac 上、由本机发请求：那样会绕开该账号自己的出口节点。token 由 CLI 在环境内自行刷新。
 

@@ -56,7 +56,10 @@ struct UsageSections: View {
     @ViewBuilder private var cageRows: some View {
         if let error = s.cageError {
             Text(error).font(.caption).foregroundStyle(.orange)
-        } else if s.cageAccounts.isEmpty {
+        } else if let notice = s.cageEnvironmentNotice {
+            Text(notice).font(.caption).foregroundStyle(.orange)
+        }
+        if s.cageError == nil, s.cageAccounts.isEmpty {
             Text(s.cageRosterLoaded ? "Cage 中暂无账号" : (s.paused ? "已暂停查询" : "正在读取 Cage 账号…"))
                 .font(.caption).foregroundStyle(.secondary)
         }

@@ -6,9 +6,17 @@ private final class TestCage: CageServing {
     var failing: Set<String> = []
     var usageIDs: [String] = []
     var sent: [String] = []
+    var loginIDs: [String] = []
+    var environmentState = CageEnvironment(ready: true, reason: nil)
+    var environmentChecks = 0
     var onUsage: ((String) async -> Void)?
 
     func accounts() async throws -> [CageAccount] { rows }
+
+    func environment() async throws -> CageEnvironment {
+        environmentChecks += 1
+        return environmentState
+    }
 
     func usage(_ id: String) async throws -> UsageResponse {
         usageIDs.append(id)
@@ -18,9 +26,13 @@ private final class TestCage: CageServing {
         return usage
     }
 
-    func loginExpiry(_ id: String) async throws -> Date? { nil }
+    func loginExpiry(_ id: String) async throws -> Date? {
+        loginIDs.append(id)
+        return nil
+    }
 
     func send(_ id: String) async throws {
+        if failing.contains(id) { throw CageError.command("Cage 命令退出码 1") }
         sent.append(id)
         usages[id] = Self.usage(end: Date().addingTimeInterval(18_000))
     }
@@ -49,6 +61,73 @@ extension TestSuite {
     func testCage() async {
         testCageUsageParsing()
         await testCageAccounts()
+        reset()
+        await testCageEnvironmentGate()
+        reset()
+        await testCageClient()
+    }
+
+    // A failed Cage command makes the next account command ask Cage's status first; while Cage reports
+    // its environment or network not ready, no account command runs at all.
+    private func testCageEnvironmentGate() async {
+        let cage = TestCage()
+        let s = Store(preferences: defaults, monitoring: false, cage: cage)
+        let future = Date().addingTimeInterval(3600)
+        let a = TestCage.row("a", number: 1)
+        let b = TestCage.row("b", number: 2)
+        cage.rows = [a, b]
+        cage.usages = ["a": TestCage.usage(end: future), "b": TestCage.usage(end: future)]
+        s.selectClaudeSource(.cage)
+        await s.refreshCageAccounts()
+        check(cage.environmentChecks == 1 && cage.usageIDs == ["a", "b"] && !s.cageEnvironmentSuspect,
+              "the first account command after selecting Cage checks Cage's status once")
+        check(cage.loginIDs == ["a", "b"], "login expiry is read once per account")
+        await s.refreshCageAccounts()
+        check(cage.environmentChecks == 1 && cage.loginIDs == ["a", "b"] && cage.usageIDs.count == 4,
+              "a healthy Cage is not rechecked and login expiry waits for its interval")
+
+        // An account-specific failure: Cage is fine, so the other account is still read.
+        cage.usageIDs.removeAll()
+        cage.failing = ["a"]
+        await s.refreshCageAccounts()
+        check(cage.usageIDs == ["a", "b"] && cage.environmentChecks == 2 && s.cageEnvironmentNotice == nil
+              && s.cageErrors["a"] != nil && s.cageErrors["b"] == nil,
+              "after one failed command Cage's status is checked and the next account proceeds")
+
+        // Cage itself is down: the round stops at the first failure and no further account command runs.
+        s.cancelRefreshRetry()
+        cage.usageIDs.removeAll()
+        cage.environmentState = CageEnvironment(ready: false, reason: "Cage 外网尚未放行")
+        await s.refreshCageAccounts()
+        check(cage.usageIDs == ["a"] && s.cageEnvironmentNotice?.hasPrefix("Cage 外网尚未放行") == true
+              && s.refreshRetryTask != nil, "an unhealthy Cage stops the round and leaves the rest to the retry")
+        s.cancelRefreshRetry()
+        cage.usageIDs.removeAll()
+        cage.failing = []
+        let checks = cage.environmentChecks
+        await s.refreshCageAccounts()
+        check(cage.usageIDs.isEmpty && cage.environmentChecks == checks + 1 && s.refreshRetryTask != nil,
+              "while Cage is not ready only its read-only status is asked, no account command runs")
+        s.cageHistory["b"]?.windowEnd = Date().addingTimeInterval(-600)
+        s.cageHistory["b"]?.lastAttempt = nil
+        await s.handleCageWindowClosed(b, generation: s.claudeGeneration)
+        check(cage.sent.isEmpty && s.cageHistory["b"]?.lastAttempt != nil && s.cageCandidate == nil,
+              "an expired window is not renewed while Cage is down and waits for the retry interval")
+
+        s.cancelRefreshRetry()
+        let discoveryChecks = cage.environmentChecks
+        await s.refreshCageAccounts(discoverOnly: true)
+        check(cage.usageIDs.isEmpty && cage.environmentChecks == discoveryChecks + 1 && cage.loginIDs.count == 2,
+              "while Cage is down the minute discovery asks only Cage's status")
+        cage.environmentState = CageEnvironment(ready: true, reason: nil)
+        await s.refreshCageAccounts(discoverOnly: true)
+        check(cage.usageIDs == ["a", "b"] && s.cageEnvironmentNotice == nil && !s.cageEnvironmentSuspect
+              && s.refreshRetryTask == nil && s.refreshRetryFailures == 0,
+              "once Cage is ready the next discovery reads every account and drops the pending backoff")
+        s.cageLoginCheckInterval = 0
+        await s.refreshCageAccounts()
+        check(cage.loginIDs.count == 4, "login expiry is read again after its interval")
+        s.cancelRefreshRetry()
     }
 
     private func testCageUsageParsing() {

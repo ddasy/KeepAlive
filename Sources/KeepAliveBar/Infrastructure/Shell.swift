@@ -71,18 +71,53 @@ enum Shell {
         return (String(data: out, encoding: .utf8) ?? "", code)
     }
 
+    // processGroup 模式下正在运行的子进程组（组号 = 子进程 pid）。App 退出时由 terminateTrackedGroups 结束，
+    // 不留下孤儿进程继续占用外部环境（如 Cage 虚拟机里的会话）。
+    private static let trackedLock = NSLock()
+    nonisolated(unsafe) private static var trackedGroups: Set<pid_t> = []
+
+    static var trackedGroupCount: Int {
+        trackedLock.lock(); defer { trackedLock.unlock() }
+        return trackedGroups.count
+    }
+
+    private static func track(_ group: pid_t, _ on: Bool) {
+        trackedLock.lock(); defer { trackedLock.unlock() }
+        if on { trackedGroups.insert(group) } else { trackedGroups.remove(group) }
+    }
+
+    // 退出前调用：给每个仍在运行的子进程组发 SIGTERM，让 CLI 自己收尾（取消远端会话）。
+    static func terminateTrackedGroups() {
+        trackedLock.lock()
+        let groups = trackedGroups
+        trackedLock.unlock()
+        for group in groups { kill(-group, SIGTERM) }
+    }
+
     // 只读查询用：子进程同样“脱钩”钥匙串责任，stdout 写进文件，并在 cwd 下运行。
     // stdin/stderr 默认接 /dev/null；需要输入或诊断时分别改为读、写指定文件。
     // 不用管道：CLI 若拉起继承 stdout 的后台进程，管道永远等不到 EOF；这里只等主进程退出。
     // 超时后 SIGKILL 主进程，返回 timedOut=true。
+    // processGroup=true：子进程自成一个进程组并登记，超时先对整组发 SIGTERM，terminationGrace 秒后仍未退出
+    // 再整组 SIGKILL，连同它拉起的子进程一起结束。
     static func runDisclaimedToFile(_ launch: String, _ args: [String], env: [String: String],
                                     cwd: String, stdoutPath: String,
                                     timeout: TimeInterval, stdinPath: String? = nil,
-                                    stderrPath: String? = nil) -> (code: Int32, timedOut: Bool) {
+                                    stderrPath: String? = nil, processGroup: Bool = false,
+                                    terminationGrace: TimeInterval = 5) -> (code: Int32, timedOut: Bool) {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
         _ = setDisclaim?(&attr, 1)
+        if processGroup {
+            // 自成进程组；SIGTERM/SIGINT/SIGHUP 恢复默认处理，确保超时或退出时的 SIGTERM 能让它收尾退出。
+            var defaults = sigset_t()
+            sigemptyset(&defaults)
+            for sig in [SIGTERM, SIGINT, SIGHUP] { sigaddset(&defaults, sig) }
+            posix_spawnattr_setsigdefault(&attr, &defaults)
+            posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF))
+            posix_spawnattr_setpgroup(&attr, 0)
+        }
 
         var fa: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fa)
@@ -104,13 +139,29 @@ enum Shell {
 
         var pid: pid_t = 0
         guard posix_spawn(&pid, launch, &fa, &attr, cArgs, cEnv) == 0 else { return (-1, false) }
+        if processGroup { track(pid, true) }
+        defer { if processGroup { track(pid, false) } }
 
         let deadline = Date().addingTimeInterval(timeout)
         var status: Int32 = 0
         while waitpid(pid, &status, WNOHANG) == 0 {
             if Date() >= deadline {
-                kill(pid, SIGKILL)
-                waitpid(pid, &status, 0)
+                guard processGroup else {
+                    kill(pid, SIGKILL)
+                    waitpid(pid, &status, 0)
+                    return (-1, true)
+                }
+                kill(-pid, SIGTERM)
+                let hardDeadline = Date().addingTimeInterval(terminationGrace)
+                while waitpid(pid, &status, WNOHANG) == 0 {
+                    if Date() >= hardDeadline {
+                        kill(-pid, SIGKILL)
+                        waitpid(pid, &status, 0)
+                        break
+                    }
+                    usleep(100_000)
+                }
+                kill(-pid, SIGKILL)   // 主进程已退出时清掉组内残留的子进程；组已空则无效果
                 return (-1, true)
             }
             usleep(200_000)

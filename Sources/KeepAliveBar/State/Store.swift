@@ -29,6 +29,11 @@ final class Store: ObservableObject {
     var cageRosterLoaded = false
     var cageAnchorsSettled = false   // 本来源下第一轮 Cage 额度读取已结束（成功或失败）
     var cageConfirmDelays: [UInt64] = [5, 10, 20, 30, 60]   // 发送后回读新窗口的间隔（秒），与直连保活一致
+    var cageLoginCheckInterval: TimeInterval = 6 * 3600     // 登录有效期变化很慢，每个账号每 6 小时查一次即可
+    // 上一条 Cage 命令失败（或刚启动 / 刚切到 Cage）：下一条账号命令前先用只读的 `cage agent call status`
+    // 确认环境，未就绪就不再进入账号环境
+    var cageEnvironmentSuspect = true
+    @Published var cageEnvironmentNotice: String?   // Cage 环境未就绪、账号命令暂停时的说明
     @Published var cageKeepaliveID: String?   // 正在确认并保活的 Cage 账号，卡片据此显示“正在保活”
     var claudeGeneration = 0
 
@@ -51,6 +56,8 @@ final class Store: ObservableObject {
         cageLoginDeadlines.removeAll()
         cageLoginChecked.removeAll()
         cageAccounts.removeAll()
+        cageEnvironmentSuspect = true
+        cageEnvironmentNotice = nil
         lastUsageQuery = nil
         guard monitoringEnabled else { return }
         refreshLoginExpiryIfNeeded()
