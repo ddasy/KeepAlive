@@ -85,7 +85,12 @@ fi
 # 编译签名全部成功后才动已安装的那份：编译失败不会把你正在用的 App 删掉。
 echo "▶ 退出旧实例（按完整可执行路径匹配，不会误伤其它进程）"
 pkill -f "^$DEST/Contents/MacOS/KeepAliveBar$" 2>/dev/null || true
-sleep 1
+# 旧实例退出时最多花 3 秒结束仍在运行的 Cage 等命令；等它真正退出再替换，
+# 否则 open 可能只是激活还没退出的旧实例。
+for _ in $(seq 50); do
+    pgrep -f "^$DEST/Contents/MacOS/KeepAliveBar$" >/dev/null 2>&1 || break
+    sleep 0.2
+done
 
 echo "▶ 替换 $DEST"
 mkdir -p "$(dirname "$DEST")"

@@ -1,8 +1,8 @@
 import SwiftUI
 import AppKit
 
-// AppDelegate：启动后开始监视菜单栏图标上的悬停；退出时结束仍在运行的外部命令（如 Cage 账号命令），
-// 不留孤儿进程继续占用 Cage 虚拟机里的会话。
+// AppDelegate：启动后开始监视菜单栏图标上的悬停；退出时结束仍在运行的外部命令（如 Cage 账号命令）：
+// 先 SIGTERM 让它们收尾，最多等 3 秒，仍未退出的强制结束，不留孤儿进程继续占用 Cage 虚拟机里的会话。
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminationSignal: DispatchSourceSignal?
 

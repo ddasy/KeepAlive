@@ -22,6 +22,8 @@ enum CageError: LocalizedError, Equatable {
     case unavailable, invalidReply, invalidUsage, noSubscriptionUsage, unexpectedInference, command(String)
     // Cage reported that its environment or network is not ready; the account command was not run.
     case environment(String)
+    // The fixed working folder failed its safety check; nothing was run and nothing was deleted.
+    case workdir(String)
     var errorDescription: String? {
         switch self {
         case .unavailable: return "未找到 Cage"
@@ -31,14 +33,8 @@ enum CageError: LocalizedError, Equatable {
         case .unexpectedInference: return "额度查询意外产生了模型调用，已丢弃结果"
         case let .command(reason): return reason
         case let .environment(reason): return reason
+        case let .workdir(reason): return reason
         }
-    }
-
-    // A failed or timed-out Cage command may come from Cage itself (SSH channel, network gate, folder share).
-    // Parse failures come from a command that finished normally and say nothing about the environment.
-    var mayIndicateEnvironmentFault: Bool {
-        if case .command = self { return true }
-        return false
     }
 }
 
@@ -87,19 +83,51 @@ struct CageWorkdirs {
     // Management commands (account list, status) do not share their folder; they still get a stable one.
     var management: URL { root.appendingPathComponent("agent", isDirectory: true) }
 
-    // Creates the directory (0700) and removes anything inside it. A symbolic link is refused rather than
-    // followed, so emptying can never reach outside the directory.
-    @discardableResult
-    func prepare(_ dir: URL) throws -> URL {
+    // Before a command. The folder and the app's own folders above it (root and its parent) must be real
+    // folders owned by this user: a symbolic link anywhere in them, which could redirect the folder somewhere
+    // else, stops the command. The folder must be empty, since this app never puts anything in it. Content
+    // that a command of ours left when it was interrupted (its marker is still there) is removed; anything
+    // else is reported and left untouched. Then the marker is written and the command may run.
+    func begin(_ dir: URL) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let type = try fm.attributesOfItem(atPath: dir.path)[.type] as? FileAttributeType
-        guard type == .typeDirectory else { throw CageError.command("Cage 工作目录不是普通文件夹：\(dir.path)") }
+        for folder in [root.deletingLastPathComponent(), root, dir] { try Self.verifyOwned(folder) }
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        for item in try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: []) {
-            try fm.removeItem(at: item)
+        let marker = marker(for: dir)
+        let items = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])
+        if !items.isEmpty {
+            guard fm.fileExists(atPath: marker.path) else {
+                throw CageError.workdir("Cage 工作目录里有不明文件，已停止调用且未删除，请检查：\(dir.path)")
+            }
+            for item in items { try fm.removeItem(at: item) }   // removes links themselves, never their targets
         }
-        return dir
+        try Data().write(to: marker)
+    }
+
+    // After a command. The folder was empty when it started, so everything in it now came from the command.
+    // The marker goes only once the folder is empty again, so a failed cleanup is retried by the next begin.
+    func finish(_ dir: URL) {
+        let fm = FileManager.default
+        guard (try? Self.verifyOwned(dir)) != nil,
+              let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: []) else { return }
+        for item in items { try? fm.removeItem(at: item) }
+        if ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? ["?"]).isEmpty {
+            try? fm.removeItem(at: marker(for: dir))
+        }
+    }
+
+    // Kept in the root, which is never a working folder and so never shared into the VM.
+    private func marker(for dir: URL) -> URL {
+        root.appendingPathComponent("." + dir.lastPathComponent + ".running")
+    }
+
+    // lstat semantics: a symbolic link is reported as a link, never followed.
+    private static func verifyOwned(_ folder: URL) throws {
+        let attributes = try FileManager.default.attributesOfItem(atPath: folder.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+              (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else {
+            throw CageError.workdir("Cage 工作目录不是本用户的普通文件夹（可能被替换成了链接），已停止调用：\(folder.path)")
+        }
     }
 }
 
@@ -162,9 +190,12 @@ struct CageClient: CageServing {
     var binary: @Sendable () -> String? = { CageClient.installedBinary() }
     var runner: Runner = CageClient.spawn
 
-    static func installedBinary() -> String? {
-        [NSHomeDirectory() + "/.local/bin/cage", "/Applications/Cage.app/Contents/Resources/cage"]
-            .first(where: FileManager.default.isExecutableFile(atPath:))
+    // 找到后按真实路径调用：~/.local/bin/cage 是指向 App 内可执行文件的链接，而 cage 按自身路径找同目录的
+    // 代理核心 mihomo。经链接拉起的 Cage 后台服务找不到它，之后每次启动环境都会失败。
+    static func installedBinary(candidates: [String] = [NSHomeDirectory() + "/.local/bin/cage",
+                                                        "/Applications/Cage.app/Contents/Resources/cage"]) -> String? {
+        candidates.first(where: FileManager.default.isExecutableFile(atPath:))
+            .map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
     }
 
     // Own process group: a timeout sends SIGTERM to cage and anything it started, so cage can close the
@@ -217,8 +248,8 @@ struct CageClient: CageServing {
             case .management: work = workdirs.management
             case let .account(id): work = workdirs.account(id)
             }
-            try workdirs.prepare(work)
-            defer { _ = try? workdirs.prepare(work) }   // leave the shared folder empty again
+            try workdirs.begin(work)
+            defer { workdirs.finish(work) }   // leave the shared folder empty again
             let scratch = scratchRoot.appendingPathComponent(Self.scratchPrefix + UUID().uuidString, isDirectory: true)
             try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             defer { try? fm.removeItem(at: scratch) }

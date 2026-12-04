@@ -86,12 +86,18 @@ enum Shell {
         if on { trackedGroups.insert(group) } else { trackedGroups.remove(group) }
     }
 
-    // 退出前调用：给每个仍在运行的子进程组发 SIGTERM，让 CLI 自己收尾（取消远端会话）。
-    static func terminateTrackedGroups() {
+    // 退出前调用，与超时同一套收尾：先给每个仍在运行的子进程组发 SIGTERM，让 CLI 自己收尾（取消远端会话）；
+    // 最多等 grace 秒，届时仍有成员的组整组 SIGKILL，不留后台进程。没有在运行的命令时立即返回。
+    static func terminateTrackedGroups(grace: TimeInterval = 3) {
         trackedLock.lock()
         let groups = trackedGroups
         trackedLock.unlock()
+        guard !groups.isEmpty else { return }
         for group in groups { kill(-group, SIGTERM) }
+        let deadline = Date().addingTimeInterval(grace)
+        func alive(_ group: pid_t) -> Bool { kill(-group, 0) == 0 }
+        while Date() < deadline, groups.contains(where: alive) { usleep(50_000) }
+        for group in groups where alive(group) { kill(-group, SIGKILL) }
     }
 
     // 只读查询用：子进程同样“脱钩”钥匙串责任，stdout 写进文件，并在 cwd 下运行。

@@ -110,7 +110,7 @@ extension Store {
         cageUsage = cageUsage.filter { ids.contains($0.key) }
         cageErrors = cageErrors.filter { ids.contains($0.key) }
         cageLoginDeadlines = cageLoginDeadlines.filter { ids.contains($0.key) }
-        cageLoginChecked = cageLoginChecked.filter { ids.contains($0.key) }
+        cageLoginNextCheck = cageLoginNextCheck.filter { ids.contains($0.key) }
         cageWeeklyRecheckAt = cageWeeklyRecheckAt.filter { ids.contains($0.key) }
     }
 
@@ -119,29 +119,23 @@ extension Store {
     }
 
     // Every command that enters an account environment (usage, login status, send) goes through here.
-    // After any failed Cage command, the next one first asks the read-only `cage agent call status` and
-    // runs only if the environment is ready with its network open. Otherwise it is not attempted, so a
-    // recovering Cage is not given more work. v1.3.0 kept retrying account commands while Cage was down.
+    // `cage account run` starts Cage's environment when it is not running, so an account command runs only
+    // right after the read-only `cage agent call status` reports the environment ready with its network
+    // open. Otherwise nothing enters an account: a Cage stopped on purpose stays stopped, and a starting or
+    // recovering one is given no extra work. v1.3.1 asked only after a failed command, so the first refresh
+    // after Cage was stopped started it again.
     func cageAccountCommand<T>(_ generation: Int, _ body: () async throws -> T) async throws -> T {
-        if cageEnvironmentSuspect {
-            let state = (try? await cage.environment()) ?? CageEnvironment(ready: false, reason: "无法读取 Cage 环境状态")
-            guard cageCurrent(generation) else { throw CancellationError() }
-            guard state.ready else {
-                let reason = (state.reason ?? "Cage 环境未就绪") + "，暂停 Cage 账号命令，恢复后自动继续"
-                if cageEnvironmentNotice != reason { log("CAGE 环境检查：\(reason)") }
-                cageEnvironmentNotice = reason
-                throw CageError.environment(reason)
-            }
-            cageEnvironmentSuspect = false
-            if cageEnvironmentNotice != nil { log("CAGE 环境检查：已就绪 → 恢复账号命令") }
-            cageEnvironmentNotice = nil
+        let state = (try? await cage.environment()) ?? CageEnvironment(ready: false, reason: "无法读取 Cage 环境状态")
+        guard cageCurrent(generation) else { throw CancellationError() }
+        guard state.ready else {
+            let reason = (state.reason ?? "Cage 环境未就绪") + "，暂停 Cage 账号命令，恢复后自动继续"
+            if cageEnvironmentNotice != reason { log("CAGE 环境检查：\(reason)") }
+            cageEnvironmentNotice = reason
+            throw CageError.environment(reason)
         }
-        do {
-            return try await body()
-        } catch let error as CageError where error.mayIndicateEnvironmentFault {
-            if cageCurrent(generation) { cageEnvironmentSuspect = true }
-            throw error
-        }
+        if cageEnvironmentNotice != nil { log("CAGE 环境检查：已就绪 → 恢复账号命令") }
+        cageEnvironmentNotice = nil
+        return try await body()
     }
 
     // Local refresh() for one account: same usage body, same sticky windowEnd rule.
@@ -174,21 +168,26 @@ extension Store {
         (try? await cageAccountCommand(generation) { () }) != nil
     }
 
-    // Login expiry changes rarely; each account checks it once per cageLoginCheckInterval.
+    // Login expiry changes rarely: after a successful read an account is checked again only after
+    // cageLoginCheckInterval. A failed read (a timeout, say) keeps the last known expiry on screen and
+    // retries after cageLoginRetryInterval instead of waiting hours.
     private func checkCageLogin(_ row: CageAccount, generation: Int) async {
         let id = row.id
-        guard cageLoginChecked[id].map({ Date().timeIntervalSince($0) >= cageLoginCheckInterval }) ?? true else { return }
-        cageLoginChecked[id] = Date()
+        if let next = cageLoginNextCheck[id], Date() < next { return }
+        // Claimed before the await, so an overlapping round does not ask a second time.
+        cageLoginNextCheck[id] = Date().addingTimeInterval(cageLoginCheckInterval)
         do {
             let deadline = try await cageAccountCommand(generation) { try await cage.loginExpiry(id) }
             guard cageCurrent(generation) else { return }
             cageLoginDeadlines[id] = deadline
+            cageLoginNextCheck[id] = Date().addingTimeInterval(cageLoginCheckInterval)
         } catch {
             guard cageCurrent(generation) else { return }
             if case CageError.environment = error {
-                cageLoginChecked[id] = nil   // not attempted: check again once Cage is back
+                cageLoginNextCheck[id] = nil   // not attempted: check again once Cage is back
             } else {
-                cageLoginDeadlines[id] = nil
+                cageLoginNextCheck[id] = Date().addingTimeInterval(cageLoginRetryInterval)
+                log("CAGE LOGIN \(row.shortName) 登录有效期读取失败：\(error.localizedDescription) → 保留上次结果，约 \(Int(cageLoginRetryInterval / 60)) 分钟后重试")
             }
         }
     }
@@ -197,70 +196,82 @@ extension Store {
         guard claudeSource == .cage, !paused else { return }
         let generation = claudeGeneration
         if let running = cageRefreshTask {
-            let covered = cageRefreshFull || discoverOnly
-            await running.value
-            guard cageCurrent(generation), !covered || cagePolledAt == nil else { return }
+            // The running round covers this request when this is only a discovery, or when that round read
+            // every account: a full refresh, or a discovery that had nothing read yet. Right after launch the
+            // minute discovery can start while the launch refresh is still reading Codex; v1.3.1 then read
+            // every account twice.
+            let readEveryAccount = await running.value
+            guard cageCurrent(generation), !(readEveryAccount || discoverOnly) || cagePolledAt == nil else { return }
             await refreshCageAccounts(discoverOnly: discoverOnly)
             return
         }
         guard !acting else { return }
         cageLoading = true
-        cageRefreshFull = !discoverOnly
-        let task = Task {
-            await readCageRoster(discoverOnly: discoverOnly, generation: generation)
+        let task = Task { () -> Bool in
+            let readEveryAccount = await readCageRoster(discoverOnly: discoverOnly, generation: generation)
             cageLoading = false
             cageRefreshTask = nil
+            return readEveryAccount
         }
         cageRefreshTask = task
-        await task.value
+        _ = await task.value
     }
 
     // Full refresh reads every ready account. Discovery (every minute) only reads the account list
     // and the accounts that have not been read yet; failed ones wait for the backoff retry.
-    private func readCageRoster(discoverOnly: Bool, generation: Int) async {
-        guard cageCurrent(generation) else { return }
+    // Returns whether this round read every ready account (always true for a full refresh).
+    private func readCageRoster(discoverOnly: Bool, generation: Int) async -> Bool {
+        var fullRead = !discoverOnly
+        guard cageCurrent(generation) else { return fullRead }
         cagePolledAt = Date()
         defer { if cageCurrent(generation) { cageAnchorsSettled = true } }
         do {
             let rows = try await cage.accounts()
-            guard cageCurrent(generation) else { return }
+            guard cageCurrent(generation) else { return fullRead }
             applyCageRoster(rows)
             cageError = nil
-            var fullRead = !discoverOnly
+            let ready = rows.filter(\.ready)
             if discoverOnly, cageEnvironmentNotice != nil {
                 // Account commands are on hold: the minute-by-minute discovery asks only Cage's read-only
                 // status, and reads every account as soon as Cage is ready instead of waiting for the backoff.
-                guard await cageEnvironmentRecovered(generation), cageCurrent(generation) else { return }
+                guard await cageEnvironmentRecovered(generation), cageCurrent(generation) else { return fullRead }
                 cancelRefreshRetry()
+                fullRead = true
+            } else if discoverOnly, !ready.isEmpty,
+                      ready.allSatisfy({ cageUsage[$0.id] == nil && cageErrors[$0.id] == nil }) {
+                // Nothing read yet (just launched or just switched to Cage): this discovery reads every
+                // account anyway, so it is the full refresh.
                 fullRead = true
             }
             if fullRead { cageUsageQuery = Date() }
             var failed = false
-            for row in rows where row.ready {
-                guard cageCurrent(generation) else { return }
+            for row in ready {
+                guard cageCurrent(generation) else { return fullRead }
                 if fullRead || (cageUsage[row.id] == nil && cageErrors[row.id] == nil) {
                     if !(await refreshCageUsage(row, generation: generation)) {
                         failed = true
-                        guard cageCurrent(generation) else { return }
+                        guard cageCurrent(generation) else { return fullRead }
                         // Cage itself is down: leave the remaining accounts to the backoff retry.
                         if cageEnvironmentNotice != nil { break }
                         continue
                     }
                 }
-                guard cageCurrent(generation) else { return }
+                guard cageCurrent(generation) else { return fullRead }
                 await checkCageLogin(row, generation: generation)
-                guard cageCurrent(generation) else { return }
+                guard cageCurrent(generation) else { return fullRead }
                 if cageEnvironmentNotice != nil { failed = true; break }
             }
             if failed { scheduleRefreshRetry("Cage 账号额度查询失败") }
             else if fullRead { refreshRetryFailures = 0 }
+            return fullRead
         } catch {
-            guard cageCurrent(generation) else { return }
+            guard cageCurrent(generation) else { return fullRead }
             cageRosterLoaded = false
             cageError = error.localizedDescription
             log("CAGE 账号列表不可用：\(error.localizedDescription)")
             scheduleRefreshRetry("Cage 账号列表不可用")
         }
+        return fullRead
     }
 
     // During startup or source changes the other providers need the first Cage anchors

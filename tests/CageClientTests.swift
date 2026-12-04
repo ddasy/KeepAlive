@@ -10,6 +10,7 @@ private final class CageRecorder: @unchecked Sendable {
     private var peak = 0
     var delay: useconds_t = 0
     var timeOut = false
+    var plantLink: URL?   // when set, the command leaves a symbolic link to it in the shared folder
 
     var invocations: [CageInvocation] { lock.withLock { calls } }
     var dirty: [String] { lock.withLock { dirtyStarts } }
@@ -30,6 +31,10 @@ private final class CageRecorder: @unchecked Sendable {
         if delay > 0 { usleep(delay) }
         // Something written into the shared folder during a command must not survive it.
         try? Data("x".utf8).write(to: URL(fileURLWithPath: call.workingDirectory).appendingPathComponent("leftover"))
+        if let plantLink {
+            try? FileManager.default.createSymbolicLink(
+                at: URL(fileURLWithPath: call.workingDirectory).appendingPathComponent("link"), withDestinationURL: plantLink)
+        }
         if timeOut { return (-1, true) }
         let args = call.arguments
         let reply: String
@@ -90,6 +95,8 @@ extension TestSuite {
         check([accountA, accountB, management].allSatisfy {
             ((try? fm.contentsOfDirectory(atPath: $0)) ?? ["<missing>"]).isEmpty
         }, "the folders are kept but emptied again after each command")
+        check(Set((try? fm.contentsOfDirectory(atPath: root.path)) ?? []) == ["account-a", "account-b", "agent"],
+              "no in-progress marker is left once commands have finished")
         check(calls.allSatisfy { !$0.stdoutPath.hasPrefix(root.path) && !$0.stderrPath.hasPrefix(root.path)
                                  && !($0.stdinPath ?? "").hasPrefix(root.path) },
               "input and output files never live in a shared folder")
@@ -117,6 +124,61 @@ extension TestSuite {
         check(refused && recorder.invocations.isEmpty && fm.fileExists(atPath: outside.appendingPathComponent("file").path),
               "a symbolic link in place of an account folder stops the command and is not emptied")
 
+        // The app never writes into a working folder, so a file found there before a command is not ours:
+        // the command stops and the file is left alone.
+        let stranger = URL(fileURLWithPath: accountA).appendingPathComponent("notes.txt")
+        try! Data("mine".utf8).write(to: stranger)
+        recorder.reset()
+        var strangerError: CageError?
+        do { _ = try await client.usage("a") } catch { strangerError = error as? CageError }
+        check(recorder.invocations.isEmpty && fm.fileExists(atPath: stranger.path)
+              && { if case .workdir = strangerError { return true }; return false }(),
+              "an unknown file in a working folder stops the command and is not deleted")
+        try! fm.removeItem(at: stranger)
+
+        // What an interrupted command of ours left behind (its marker is still there) is cleaned up.
+        let marker = root.appendingPathComponent(".account-a.running")
+        try! Data().write(to: marker)
+        try! Data("x".utf8).write(to: URL(fileURLWithPath: accountA).appendingPathComponent("partial"))
+        _ = try? await client.usage("a")
+        check(recorder.invocations.count == 1 && recorder.dirty.isEmpty && !fm.fileExists(atPath: marker.path)
+              && ((try? fm.contentsOfDirectory(atPath: accountA)) ?? ["<missing>"]).isEmpty,
+              "content left by an interrupted command is removed before the next one")
+
+        // A link the command leaves in the shared folder is removed as a link; its target is untouched.
+        let target = base.appendingPathComponent("target", isDirectory: true)
+        try! fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try! Data("keep".utf8).write(to: target.appendingPathComponent("file"))
+        recorder.plantLink = target
+        _ = try? await client.usage("a")
+        recorder.plantLink = nil
+        check(fm.fileExists(atPath: target.appendingPathComponent("file").path)
+              && ((try? fm.contentsOfDirectory(atPath: accountA)) ?? ["<missing>"]).isEmpty,
+              "cleanup removes a link left in the folder without touching what it points to")
+
+        // A link anywhere in the app's own folders (here the root or the folder above it) could redirect the
+        // working folder somewhere else: the command stops before anything there is touched.
+        for (name, linked) in [("parent", "linked"), ("root", "cage")] {
+            let real = base.appendingPathComponent("real-\(name)", isDirectory: true)
+            let realRoot = name == "parent" ? real.appendingPathComponent("cage", isDirectory: true) : real
+            try! fm.createDirectory(at: realRoot.appendingPathComponent("agent"), withIntermediateDirectories: true)
+            try! Data("keep".utf8).write(to: realRoot.appendingPathComponent("agent/file"))
+            try! Data().write(to: realRoot.appendingPathComponent(".agent.running"))
+            let holder = base.appendingPathComponent("holder-\(name)", isDirectory: true)
+            try! fm.createDirectory(at: holder, withIntermediateDirectories: true)
+            try! fm.createSymbolicLink(at: holder.appendingPathComponent(linked), withDestinationURL: real)
+            var redirected = client
+            redirected.workdirs = CageWorkdirs(root: name == "parent"
+                ? holder.appendingPathComponent("linked/cage", isDirectory: true)
+                : holder.appendingPathComponent("cage", isDirectory: true))
+            recorder.reset()
+            let stopped: Bool
+            do { _ = try await redirected.accounts(); stopped = false } catch { stopped = true }
+            check(stopped && recorder.invocations.isEmpty
+                  && fm.fileExists(atPath: realRoot.appendingPathComponent("agent/file").path),
+                  "a link in place of the \(name) folder stops the command and nothing behind it is deleted")
+        }
+
         // One Cage command at a time, even when two accounts are queried together.
         recorder.reset()
         recorder.delay = 200_000
@@ -131,11 +193,7 @@ extension TestSuite {
         var timeoutError: CageError?
         do { _ = try await client.usage("a") } catch { timeoutError = error as? CageError }
         recorder.timeOut = false
-        check(timeoutError == .command("Cage 调用超时") && timeoutError?.mayIndicateEnvironmentFault == true,
-              "a timed-out command counts as a possible environment fault")
-        check(CageError.invalidUsage.mayIndicateEnvironmentFault == false
-              && CageError.environment("x").mayIndicateEnvironmentFault == false,
-              "parse failures and skipped commands do not trip the environment check")
+        check(timeoutError == .command("Cage 调用超时"), "a timed-out command is reported as a timeout")
 
         // Scratch folders of interrupted calls (and of v1.3.0) are swept once they are old.
         let old = scratch.appendingPathComponent(CageClient.scratchPrefix + "old")
@@ -154,8 +212,84 @@ extension TestSuite {
         check(throttle.claim(now: t0) && !throttle.claim(now: t0.addingTimeInterval(1800))
               && throttle.claim(now: t0.addingTimeInterval(3601)), "the scratch sweep runs at once, then at most hourly")
 
+        testInstalledBinaryResolvesLinks(base)
         testCageEnvironmentParsing()
         testProcessGroupTimeout(base)
+        testTerminateOnQuit(base)
+    }
+
+    // cage finds its bundled proxy core next to its own path, so a link to it is called by its real path.
+    private func testInstalledBinaryResolvesLinks(_ base: URL) {
+        let fm = FileManager.default
+        let app = base.appendingPathComponent("binary/App/Resources")
+        let bin = base.appendingPathComponent("binary/bin")
+        try! fm.createDirectory(at: app, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let real = app.appendingPathComponent("cage")
+        try! Data("#!/bin/sh\n".utf8).write(to: real)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: real.path)
+        let link = bin.appendingPathComponent("cage")
+        try! fm.createSymbolicLink(atPath: link.path, withDestinationPath: "../App/Resources/cage")
+        let expected = real.resolvingSymlinksInPath().path
+        check(CageClient.installedBinary(candidates: [link.path, "/nonexistent/cage"]) == expected,
+              "a linked cage is called by the real path of the app's executable")
+        check(CageClient.installedBinary(candidates: [bin.appendingPathComponent("missing").path, real.path]) == expected,
+              "the app's executable is used when the link is missing")
+        check(CageClient.installedBinary(candidates: [bin.appendingPathComponent("missing").path]) == nil,
+              "no cage is found when none is installed")
+    }
+
+    // Quitting ends running commands the same bounded way as a timeout: SIGTERM, then SIGKILL after the grace.
+    private func testTerminateOnQuit(_ base: URL) {
+        let output = base.appendingPathComponent("quit.out")
+        func start(_ script: String) -> DispatchSemaphore {
+            let done = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                _ = Shell.runDisclaimedToFile("/bin/sh", ["-c", script], env: ["PATH": "/usr/bin:/bin"], cwd: base.path,
+                                              stdoutPath: output.path, timeout: 60, processGroup: true)
+                done.signal()
+            }
+            return done
+        }
+        func readPID(_ url: URL) -> pid_t? {
+            for _ in 0..<150 {
+                if let text = try? String(contentsOf: url, encoding: .utf8),
+                   let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)) { return pid }
+                usleep(20_000)
+            }
+            return nil
+        }
+        func gone(_ pid: pid_t?) -> Bool {
+            guard let pid else { return false }
+            for _ in 0..<30 { if kill(pid, 0) != 0 { return true }; usleep(100_000) }
+            return false
+        }
+
+        let idleStart = Date()
+        Shell.terminateTrackedGroups()
+        check(Date().timeIntervalSince(idleStart) < 0.1, "quitting with no command running does not wait")
+
+        // A command that stops on SIGTERM ends at once, without waiting out the grace.
+        let politePID = base.appendingPathComponent("polite.pid")
+        let polite = start("sleep 30 & echo $! > '\(politePID.path)'; wait")
+        let politeChild = readPID(politePID)
+        let politeStart = Date()
+        Shell.terminateTrackedGroups(grace: 3)
+        check(politeChild != nil && Date().timeIntervalSince(politeStart) < 1.5
+              && polite.wait(timeout: .now() + 3) == .success && gone(politeChild),
+              "on quit a command that stops on SIGTERM ends quickly, together with its children")
+
+        // A command that ignores SIGTERM is killed, with its children, once the grace has passed.
+        let stubbornPID = base.appendingPathComponent("stubborn.pid")
+        let stubborn = start("trap '' TERM; sleep 30 & echo $! > '\(stubbornPID.path)'; wait")
+        let stubbornChild = readPID(stubbornPID)
+        let stubbornStart = Date()
+        Shell.terminateTrackedGroups(grace: 0.5)
+        let waited = Date().timeIntervalSince(stubbornStart)
+        check(stubbornChild != nil && waited >= 0.4 && waited < 2
+              && stubborn.wait(timeout: .now() + 3) == .success && gone(stubbornChild),
+              "on quit a command that ignores SIGTERM is killed with its children after the grace period")
+        check(Shell.trackedGroupCount == 0, "no process group stays tracked after quitting")
     }
 
     private func testCageEnvironmentParsing() {

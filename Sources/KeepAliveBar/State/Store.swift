@@ -13,8 +13,7 @@ final class Store: ObservableObject {
 
     @Published private(set) var claudeSource: ClaudeSource
     let cage: CageServing
-    var cageRefreshTask: Task<Void, Never>?
-    var cageRefreshFull = false
+    var cageRefreshTask: Task<Bool, Never>?   // 正在进行的一轮 Cage 读取；结果为这一轮是否读了全部账号
     @Published var cageAccounts: [CageAccount] = []
     @Published var cageHistory: [String: CageHistory] { didSet { saveCageHistory() } }
     @Published var cageUsage: [String: CageUsage] = [:]
@@ -24,15 +23,13 @@ final class Store: ObservableObject {
     @Published var cageLoading = false
     var cagePolledAt: Date?
     var cageUsageQuery: Date?
-    var cageLoginChecked: [String: Date] = [:]
+    var cageLoginNextCheck: [String: Date] = [:]   // 每个账号下一次读取登录有效期的时间
     var cageWeeklyRecheckAt: [String: Date] = [:]
     var cageRosterLoaded = false
     var cageAnchorsSettled = false   // 本来源下第一轮 Cage 额度读取已结束（成功或失败）
     var cageConfirmDelays: [UInt64] = [5, 10, 20, 30, 60]   // 发送后回读新窗口的间隔（秒），与直连保活一致
-    var cageLoginCheckInterval: TimeInterval = 6 * 3600     // 登录有效期变化很慢，每个账号每 6 小时查一次即可
-    // 上一条 Cage 命令失败（或刚启动 / 刚切到 Cage）：下一条账号命令前先用只读的 `cage agent call status`
-    // 确认环境，未就绪就不再进入账号环境
-    var cageEnvironmentSuspect = true
+    var cageLoginCheckInterval: TimeInterval = 6 * 3600     // 登录有效期变化很慢，读取成功后每个账号 6 小时再查
+    var cageLoginRetryInterval: TimeInterval = 15 * 60      // 读取失败（超时等）后保留上次结果，15 分钟后重试
     @Published var cageEnvironmentNotice: String?   // Cage 环境未就绪、账号命令暂停时的说明
     @Published var cageKeepaliveID: String?   // 正在确认并保活的 Cage 账号，卡片据此显示“正在保活”
     var claudeGeneration = 0
@@ -54,9 +51,8 @@ final class Store: ObservableObject {
         cageUsage.removeAll()
         cageWeeklyRecheckAt.removeAll()
         cageLoginDeadlines.removeAll()
-        cageLoginChecked.removeAll()
+        cageLoginNextCheck.removeAll()
         cageAccounts.removeAll()
-        cageEnvironmentSuspect = true
         cageEnvironmentNotice = nil
         lastUsageQuery = nil
         guard monitoringEnabled else { return }
@@ -254,7 +250,9 @@ final class Store: ObservableObject {
     var codexNoSnapshotSince: Date?
     var weeklyBlockLoggedAt: Date?  // Codex 周限拦截日志的节流时刻（每小时最多一条）
     var claudeWeeklyRecheckAt: Date? // Claude 周限满时的下次联网复查时刻（稀疏复查，不再 3 分钟一轮）
-    var lastCrossRefresh: Date?
+    // 上一次完整刷新（启动、交叉周期、手动、打开弹窗、失败重试）开始的时间。交叉模式的周期刷新从它算起，
+    // 刚做过完整刷新就不再重复：v1.3.1 启动后第一个 tick 会紧接着启动刷新再读一遍全部 Cage 账号。
+    var lastFullRefresh: Date?
     var crossRefreshing = false
     var lastCrossWaitLog: [String: Date] = [:]
     var lastCodexPoll: Date?

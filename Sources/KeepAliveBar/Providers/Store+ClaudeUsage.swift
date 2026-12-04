@@ -26,6 +26,7 @@ extension Store {
     }
 
     func refresh() async {
+        lastFullRefresh = Date()
         cancelRefreshRetry()
         await readCodexUsage()          // Codex：先查远程用量，失败时回退本地快照
         if !crossActive { maybeActCodex() }

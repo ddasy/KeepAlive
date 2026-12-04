@@ -60,11 +60,16 @@
 - **`cage account run` 是项目命令，会把调用时的工作目录共享进虚拟机**：写入 `~/.claude-cage/projects.json`，并为它单独保留一条 SSH 连接承载 sshfs 挂载，不会自动撤销。v1.3.0 每次调用都在一个新的临时目录里执行，一小时内积累了 37 个共享，最终导致 Cage 的 SSH 通道中断、外网被关闭。现在的约束：
   - 每个账号固定使用 `~/.local/state/keepalivebar/cage/account-<id>`（权限 0700，保持为空）。同一账号的所有命令复用这一个目录，账号之间互不共用，Cage 里每个账号最多一条共享。管理命令（`agent call`）不共享目录，固定使用 `…/cage/agent`。
   - 路径不能含空格、引号、反斜杠或控制字符，否则 Cage 拒绝共享，所以不放在 `Application Support` 下。账号 ID 不是纯字母数字时，用哈希作目录名。
-  - 目录在命令前后都会清空，但目录本身保留：删掉会让 Cage 留下一条指向不存在路径的登记。输入/输出文件放在 `$TMPDIR/KeepAliveCage-*`，用完即删；因退出 App 中断而残留的，在首次调用时及之后每小时清理一次（只清超过 10 分钟的）。
+  - 目录本身保留：删掉会让 Cage 留下一条指向不存在路径的登记。清理只删本程序的命令产生的东西（`CageWorkdirs.begin` / `finish`）：
+    - 命令前，工作目录及其上两级（`cage`、`keepalivebar`）必须是本用户的普通文件夹，任何一级是软链接都停止调用，避免被重定向到别处删东西。
+    - 本程序从不往工作目录里放文件，所以命令前目录必须为空；有不明文件就报错停止，不删。命令开始前在 `cage/` 下写一个 `.<目录名>.running` 标记（`cage/` 本身不会被共享），命令后删掉目录里新出现的内容（软链接只删链接本身），清空后再删标记。命令中途被打断留下标记时，下一次调用会先把它的残留清掉。
+  - 输入/输出文件放在 `$TMPDIR/KeepAliveCage-*`，用完即删；因退出 App 中断而残留的，在首次调用时及之后每小时清理一次（只清超过 10 分钟的）。
   - 不要改回每次调用新建目录，也不要用家目录、项目目录或任何会变化的目录作工作目录。
-- 所有 Cage 命令全局串行（`CageCommandGate`），每条命令在独立进程组里运行：超时先对整组发 SIGTERM（cage 会收尾虚拟机里的会话），宽限 5 秒后再 SIGKILL；App 退出（含 `pkill` 的 SIGTERM）时结束仍在运行的命令组。
-- 环境熔断：启动、切换到 Cage，或任何一条 Cage 命令失败/超时后，下一条账号命令前先查 `cage agent call status`。环境未就绪、外网未放行或已暂停时，不再执行任何账号命令，只在弹窗里提示；每分钟的账号发现只查只读状态，就绪后当轮读取全部账号，不必等 `scheduleRefreshRetry` 的退避；到期续窗顺延一个重试间隔。单个账号自身的失败（环境正常）不影响其他账号。
-- 登录有效期（`auth status`）每个账号每 6 小时查一次（`cageLoginCheckInterval`）。
+- 所有 Cage 命令全局串行（`CageCommandGate`），每条命令在独立进程组里运行：超时先对整组发 SIGTERM（cage 会收尾虚拟机里的会话），宽限 5 秒后再 SIGKILL；App 退出（菜单退出或 `pkill` 的 SIGTERM）时走同一套收尾：先 SIGTERM，最多等 3 秒，仍有成员的组整组 SIGKILL（`Shell.terminateTrackedGroups`）。`build-app.sh` 会等旧实例真正退出后再替换并启动。
+- 环境检查：`cage account run` 遇到环境没在运行时会**自动启动 Cage 环境**（没有关闭这一行为的选项），所以每条账号命令执行前都先查只读的 `cage agent call status`（`Store.cageAccountCommand`），环境就绪且外网放行才执行。环境未运行、正在启动、外网未放行或已暂停时，不再执行任何账号命令，只在弹窗里提示；每分钟的账号发现只查只读状态，就绪后当轮读取全部账号，不必等 `scheduleRefreshRetry` 的退避；到期续窗顺延一个重试间隔。单个账号自身的失败（环境正常）不影响其他账号。v1.3.1 只在命令失败后才检查，用户主动停掉的 Cage 会被下一次刷新重新启动。
+- 读取分两种：完整刷新（启动、每 5 分钟、手动）读全部就绪账号；每分钟的账号发现只读账号列表和还没有读数的账号。同一时间只跑一轮，后来的请求等前一轮结束，再按它**实际读了哪些账号**判断要不要再跑：前一轮读了全部账号（完整刷新，或刚启动、一个账号都还没读过时的发现），就不重复。交叉模式每 5 分钟的周期刷新从上一次任意完整刷新算起（`lastFullRefresh` / `crossRefreshDue`）。v1.3.1 启动时会把每个账号读两遍：一是启动后第一个 tick 紧接着「立即拉取」又做了一次周期刷新；二是「立即拉取」先查 Codex，Codex 较慢时每分钟的发现会先开始读，完整刷新排在后面又读一遍。
+- 可执行文件按真实路径调用（`CageClient.installedBinary`）：`~/.local/bin/cage` 是指向 `/Applications/Cage.app/Contents/Resources/cage` 的链接，而 cage 按自身路径找同目录的代理核心 `mihomo`。经链接拉起的 Cage 后台服务找不到它，之后每次启动环境都报「代理核心缺失」，直到后台服务从 App 内的路径重新拉起（`/Applications/Cage.app/Contents/Resources/cage restart`）。
+- 登录有效期（`auth status`）读取成功后，每个账号 6 小时后再查（`cageLoginCheckInterval`）；读取失败（超时等）保留上次结果，15 分钟后重试（`cageLoginRetryInterval`）；因 Cage 环境未就绪而没执行的，环境恢复后立即补查。
 - 额度由账号环境里的 Claude Code 读取：`-p --input-format stream-json` 加 `get_usage` 控制请求，不调用模型，返回的 `rate_limits` 就是 `/api/oauth/usage` 的响应体，直接用 `UsageResponse` 解码。不要改回 `claude-accounts.change` 或 Cage 的 `quota` 字段：那是 Cage 自己的缓存，可能是旧数据，过期窗口还会被丢弃。
 - 不要把 Cage 账号的 token 读到 Mac 上、由本机发请求：那样会绕开该账号自己的出口节点。token 由 CLI 在环境内自行刷新。
 

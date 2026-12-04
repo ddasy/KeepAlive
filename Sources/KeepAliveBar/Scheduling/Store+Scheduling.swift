@@ -168,16 +168,20 @@ extension Store {
         return "当前实际间隔：" + gaps.joined(separator: "，")
     }
 
+    // 交叉模式每 5 分钟读一次两边真值；任何一次完整刷新都算数。
+    func crossRefreshDue(at now: Date) -> Bool {
+        lastFullRefresh.map { now.timeIntervalSince($0) >= 300 } ?? true
+    }
+
     func tick() {
         now = Date()   // 登录到期提醒在暂停时也继续计时
         refreshLoginExpiryIfNeeded()
         expireTemporaryOrderIfNeeded()   // 排序属于展示，暂停时同样按到期恢复自动排序
         guard !paused else { return }   // 暂停：不联网、不续窗
         // 交叉模式需周期性读两边真值，识别用户在等待期间自行开启的新窗口。
-        if crossActive, !crossRefreshing,
-           lastCrossRefresh.map({ now.timeIntervalSince($0) >= 300 }) ?? true {
+        if crossActive, !crossRefreshing, crossRefreshDue(at: now) {
             crossRefreshing = true
-            lastCrossRefresh = now
+            lastFullRefresh = now
             Task {
                 await refresh()
                 crossRefreshing = false
