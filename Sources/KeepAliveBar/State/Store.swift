@@ -250,10 +250,10 @@ final class Store: ObservableObject {
     var codexNoSnapshotSince: Date?
     var weeklyBlockLoggedAt: Date?  // Codex 周限拦截日志的节流时刻（每小时最多一条）
     var claudeWeeklyRecheckAt: Date? // Claude 周限满时的下次联网复查时刻（稀疏复查，不再 3 分钟一轮）
-    // 上一次完整刷新（启动、交叉周期、手动、打开弹窗、失败重试）开始的时间。交叉模式的周期刷新从它算起，
+    // 上一次完整刷新（启动、定时查询、手动、打开弹窗、失败重试）开始的时间。定时查询从它算起，
     // 刚做过完整刷新就不再重复：v1.3.1 启动后第一个 tick 会紧接着启动刷新再读一遍全部 Cage 账号。
     var lastFullRefresh: Date?
-    var crossRefreshing = false
+    var periodicRefreshing = false
     var lastCrossWaitLog: [String: Date] = [:]
     var lastCodexPoll: Date?
     var codexUsageSourceLoggedAt: Date?   // "退回 rollout" 提示的节流时刻（每小时最多一条）
@@ -383,14 +383,15 @@ final class Store: ObservableObject {
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
         let needsBootstrap = claudeSource == .cage || windowEnd == nil
         log("APP start (Claude=\(claudeSource.rawValue) claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) antigravityAuto=\(antigravityAutoEnabled) paused=\(paused)) — \(needsBootstrap ? "立即拉取" : "5 分钟后首次拉取")")
-        Task {
-            // 有持久化时间时延续原来的 5 分钟启动缓冲；没有时间（菜单栏会显示“–”）则立即恢复状态。
-            if !needsBootstrap {
-                try? await Task.sleep(nanoseconds: 300_000_000_000)
-            }
-            await refresh()
+        if needsBootstrap {
+            // 没有持久化时间（菜单栏会显示“–”）或 Cage：立即恢复状态。
+            Task { await refresh() }
+        } else {
+            // 有持久化时间：沿用 5 分钟启动缓冲，首次拉取交给定时查询（从启动时刻起算）。
+            // 不另起延时任务，免得和同一时刻到期的定时查询重复查询。
+            lastFullRefresh = Date()
         }
-        // 本地倒计时 + 到点判断；不再定时轮询接口（resets_at 在一个 5h 窗口内固定不变）
+        // 每 5 秒：本地倒计时 + 到点判断 + 各家用量的定时查询（见 tick）
         tickTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }

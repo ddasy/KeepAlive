@@ -16,7 +16,7 @@ extension Store {
 
     // 由 tick 和每次额度查询后调用。纯本地判断：依据最近的额度快照，有组的 5h 窗口未开始或已到期才动手。
     func maybeActAntigravity() {
-        guard antigravityAutoEnabled, antigravityAvailable, !paused, !anyKeepaliveActing, !crossRefreshing else { return }
+        guard antigravityAutoEnabled, antigravityAvailable, !paused, !anyKeepaliveActing, !keepaliveWaitsForPoll else { return }
         if antigravityWeeklyBlocked {
             if antigravityWeeklyBlockLoggedAt.map({ Date().timeIntervalSince($0) >= 3600 }) ?? true {
                 antigravityWeeklyBlockLoggedAt = Date()

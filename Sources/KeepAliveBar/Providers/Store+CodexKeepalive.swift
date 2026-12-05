@@ -4,7 +4,7 @@ extension Store {
     // Codex 没有公开 usage 查询接口：有本地 reset 就按 reset 续窗；没有时间时，
     // 首次观察开始计时，连续 5 小时后发送一次 Reply OK 激活，随后等待新的 rollout 快照。
     func maybeActCodex() {
-        guard codexAutoEnabled, !paused, !anyKeepaliveActing, !crossRefreshing else { return }
+        guard codexAutoEnabled, !paused, !anyKeepaliveActing, !keepaliveWaitsForPoll else { return }
         // 周限剩余 0 → 本周不再触发 5h 保活，等越过周重置时刻自动恢复
         if codexWeeklyBlocked {
             if weeklyBlockLoggedAt == nil || Date().timeIntervalSince(weeklyBlockLoggedAt!) >= 3600 {

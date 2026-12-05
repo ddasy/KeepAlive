@@ -283,7 +283,7 @@ extension Store {
 
     // Local maybeAct(): a pure local decision; the online confirmation happens in handleCageWindowClosed.
     func maybeActCage() {
-        guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !crossRefreshing, !cageLoading,
+        guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !periodicRefreshing, !cageLoading,
               let row = cageCandidate, !crossYieldsPriority(.claude, cageAccount: row),
               crossAllowsFire(.claude, cageAccount: row) else { return }
         acting = true

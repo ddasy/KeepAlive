@@ -168,8 +168,25 @@ extension Store {
         return "当前实际间隔：" + gaps.joined(separator: "，")
     }
 
-    // 交叉模式每 5 分钟读一次两边真值；任何一次完整刷新都算数。
-    func crossRefreshDue(at now: Date) -> Bool {
+    // Claude 用量定时查询的开关。本地凭据：与保活、交叉保活无关，没暂停就查；查询失败、被 429 限流时
+    // 交给 scheduleRefreshRetry 的指数退避（3 分钟起翻倍、封顶 30 分钟），退避期间定时查询不插队。
+    // Cage：暂保持原规则，只在交叉保活生效时每 5 分钟完整刷新全部账号。
+    var claudeUsagePollEnabled: Bool {
+        guard !paused else { return false }
+        switch claudeSource {
+        // 429 同样会排一个退避重试，所以只看有没有待执行的重试；不另看 usageRateLimited，
+        // 免得某次 429 后没排上重试（例如恰好暂停）时定时查询永远停住。
+        case .local: return refreshRetryTask == nil
+        case .cage: return crossActive
+        }
+    }
+
+    // 交叉保活生效时，Codex / Antigravity 续窗要等正在进行的 Claude 定时查询读完真值再排间隔；
+    // 不开交叉保活时 Claude 的读数与它们无关，不必等（Codex 窗口从发送时刻起算，晚一秒少一秒）。
+    var keepaliveWaitsForPoll: Bool { periodicRefreshing && crossActive }
+
+    // 定时查询每 5 分钟一次；任何一次完整刷新（启动、手动、失败重试等）都算数，从它重新计时。
+    func periodicRefreshDue(at now: Date) -> Bool {
         lastFullRefresh.map { now.timeIntervalSince($0) >= 300 } ?? true
     }
 
@@ -178,13 +195,18 @@ extension Store {
         refreshLoginExpiryIfNeeded()
         expireTemporaryOrderIfNeeded()   // 排序属于展示，暂停时同样按到期恢复自动排序
         guard !paused else { return }   // 暂停：不联网、不续窗
-        // 交叉模式需周期性读两边真值，识别用户在等待期间自行开启的新窗口。
-        if crossActive, !crossRefreshing, crossRefreshDue(at: now) {
-            crossRefreshing = true
+        // Claude 用量每 5 分钟查一次（条件见 claudeUsagePollEnabled），既更新显示，
+        // 也让保活和交叉保活识别用户自行开启的新窗口。
+        // 本地凭据：有保活正在进行（含到点确认时它自己的查询）就先不查，免得两次查询并发、在 token 临近过期时误报需要重新登录。
+        // Cage 暂保持原规则，不受此限（Cage 命令本身全局串行）。
+        if claudeUsagePollEnabled, !periodicRefreshing, claudeSource == .cage || !anyKeepaliveActing,
+           periodicRefreshDue(at: now) {
+            periodicRefreshing = true
             lastFullRefresh = now
+            let source = claudeSource
             Task {
-                await refresh()
-                crossRefreshing = false
+                if source == .local { await refreshClaudeUsage() } else { await refresh() }
+                periodicRefreshing = false
                 maybeAct()
                 maybeActCodex()
             }
@@ -194,7 +216,7 @@ extension Store {
         if monitoringEnabled {
             refreshAntigravityUsage(minInterval: antigravityAutoEnabled ? antigravityKeepalivePollSec : antigravityPollIntervalSec)
         }
-        if claudeSource == .cage, !crossRefreshing, !cageLoading, !acting,
+        if claudeSource == .cage, !periodicRefreshing, !cageLoading, !acting,
            cagePolledAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true {
             Task { await refreshCageAccounts(discoverOnly: true) }
         }
@@ -259,7 +281,7 @@ extension Store {
     // windowEnd 仍指向旧窗口末尾（已过去）→ 能持续触发续窗与退避重试，不会像旧代码那样卡死。
     func maybeAct() {
         if claudeSource == .cage { maybeActCage(); return }
-        guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !crossRefreshing else { return }
+        guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !periodicRefreshing else { return }
         let now = Date()
         // 距上次“尝试”不足 retryIntervalSec 则不动（失败/未续窗时按此退避重试）
         if let la = lastAttempt, now.timeIntervalSince(la) < retryIntervalSec { return }

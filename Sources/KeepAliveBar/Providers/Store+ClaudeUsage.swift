@@ -35,6 +35,13 @@ extension Store {
             await refreshCageAccounts()
             return
         }
+        await refreshClaudeUsage()
+    }
+
+    // 只查本地凭据的 Claude 用量：不读 Codex（它有自己的定时查询），也不取消退避定时器。
+    // 每 5 分钟的定时查询直接调用它；refresh() 读完 Codex 后也走这里。
+    func refreshClaudeUsage() async {
+        guard !paused, claudeSource == .local else { return }
         let generation = claudeGeneration
         guard await proxyEnabled() else {   // 前置条件：代理未开则跳过用量刷新（Codex 已在上方读完）
             guard generation == claudeGeneration else { return }

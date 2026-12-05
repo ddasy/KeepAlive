@@ -3,6 +3,23 @@ import Foundation
 extension TestSuite {
     func testStoreScheduling() {
         let s = Store(preferences: defaults, monitoring: false)
+        // Claude 用量定时查询与保活、交叉保活无关：只有一个 Claude、什么保活都不开也照常查。
+        s.paused = false
+        s.claudeAutoEnabled = false
+        s.codexAutoEnabled = false
+        s.crossKeepaliveEnabled = false
+        check(s.claudeUsagePollEnabled, "Claude usage is polled without any keepalive")
+        s.paused = true
+        check(!s.claudeUsagePollEnabled, "pausing stops the periodic Claude usage poll")
+        s.paused = false
+        s.refreshRetryTask = Task {}
+        check(!s.claudeUsagePollEnabled, "a failure or 429 leaves the next query to the pending exponential backoff")
+        s.cancelRefreshRetry()
+        check(s.claudeUsagePollEnabled, "the periodic poll resumes once no retry is pending")
+        s.codexAutoEnabled = true
+        s.periodicRefreshing = true
+        check(!s.keepaliveWaitsForPoll, "without cross keepalive a Claude poll does not hold back Codex or Antigravity")
+        s.periodicRefreshing = false
         check(!s.codexFirst, "fresh install keeps Claude first")
         check(!s.crossCentered, "fresh install keeps threshold mode")
         s.codexFirst = true
@@ -16,6 +33,9 @@ extension TestSuite {
         s.crossIntervalMinutes = 120
         let current = Date()
         s.windowEnd = current.addingTimeInterval(4 * 3600) // Claude started one hour ago
+        s.periodicRefreshing = true
+        check(s.crossActive && s.keepaliveWaitsForPoll, "in cross mode keepalive waits for the running Claude poll")
+        s.periodicRefreshing = false
         s.codexWindowClosed = true
         check(s.crossWaitUntil(.codex) != nil, "Codex defers against Claude server window")
         check(s.crossWaitUntil(.claude) == nil, "first side has no counterpart anchor")

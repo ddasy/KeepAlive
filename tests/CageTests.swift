@@ -110,9 +110,9 @@ extension TestSuite {
         // the launch refresh does not read everything again.
         let launched = Date()
         s.lastFullRefresh = nil
-        check(s.crossRefreshDue(at: launched), "with no full refresh yet the cross refresh is due")
+        check(s.periodicRefreshDue(at: launched), "with no full refresh yet the cross refresh is due")
         s.lastFullRefresh = launched
-        check(!s.crossRefreshDue(at: launched.addingTimeInterval(5)) && s.crossRefreshDue(at: launched.addingTimeInterval(300)),
+        check(!s.periodicRefreshDue(at: launched.addingTimeInterval(5)) && s.periodicRefreshDue(at: launched.addingTimeInterval(300)),
               "a full refresh postpones the periodic cross refresh by five minutes")
     }
 
@@ -314,6 +314,10 @@ extension TestSuite {
         s.cageHistory["b", default: CageHistory()].windowEnd = sameEnd
         check(s.crossActive && s.crossCenterMinutes == 150 && s.cageCandidate?.id == "a"
               && s.crossYieldsPriority(.claude, cageAccount: b), "two simultaneous Cage expiries have one winner")
+        check(s.claudeUsagePollEnabled, "Cage keeps its periodic full refresh while cross keepalive is active")
+        s.crossKeepaliveEnabled = false
+        check(!s.claudeUsagePollEnabled, "Cage has no periodic full refresh without cross keepalive")
+        s.crossKeepaliveEnabled = true
         s.cageHistory["a"]?.windowEnd = now.addingTimeInterval(18_000)
         check(s.crossWaitUntil(.claude, cageAccount: a) == nil && s.crossWaitUntil(.claude, cageAccount: b) != nil,
               "one Cage renewal defers its sibling but excludes its own start")
