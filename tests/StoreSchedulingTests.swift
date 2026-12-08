@@ -124,5 +124,42 @@ extension TestSuite {
             ends[side] = sent.addingTimeInterval(18000)
             previous = sent
         }
+
+        // Codex wham/usage 瞬断回退本地 rollout：不得用更旧的 rollout 覆盖内存里较新的周限 100% 状态。
+        let codex = Store(preferences: defaults, monitoring: false)
+        codex.paused = false
+        codex.codexAutoEnabled = true
+        codex.codexAvailable = true
+        codex.codexWindowClosed = true
+        codex.codexSnapshotAt = current
+        codex.codexWeeklyUsed = 100
+        codex.codexWeeklyReset = current.addingTimeInterval(48 * 3600)
+        codex.codexLastFireFailed = true
+        codex.codexLastFireResult = "Codex 保活失败：The network connection was lost."
+        let olderTS = ISO8601DateFormatter().string(from: current.addingTimeInterval(-7 * 86400))
+        let olderLine = """
+        {"timestamp":"\(olderTS)","payload":{"rate_limits":{"plan_type":"plus","primary":{"used_percent":14.0,"window_minutes":300,"resets_at":\(Int(current.addingTimeInterval(-6 * 86400).timeIntervalSince1970))},"secondary":{"used_percent":49.0,"window_minutes":10080,"resets_at":\(Int(current.addingTimeInterval(-3 * 86400).timeIntervalSince1970))}}}}
+        """
+        codex.applyCodexRolloutOutput(olderLine, now: current)
+        check(codex.codexWeeklyUsed == 100 && codex.codexWeeklyBlocked,
+              "older rollout snapshot must not overwrite newer remote weekly-blocked state")
+        check(codex.codexWindowClosed && codex.codexAvailable,
+              "older rollout snapshot must not clear codexWindowClosed or codexAvailable")
+        codex.applyCodexRolloutOutput("", now: current)
+        check(codex.codexAvailable && codex.codexWeeklyBlocked,
+              "empty rollout output must not wipe an existing fresher Codex snapshot")
+        codex.maybeActCodex()
+        check(!codex.codexLastFireFailed && codex.codexLastFireResult.isEmpty,
+              "weekly-blocked maybeActCodex clears stale Codex fire failure banner")
+
+        // 更新的 rollout 快照（晚于 codexSnapshotAt）仍正常覆盖。
+        let newerTS = ISO8601DateFormatter().string(from: current.addingTimeInterval(60))
+        let newerReset = Int(current.addingTimeInterval(3 * 86400).timeIntervalSince1970)
+        let newerLine = """
+        {"timestamp":"\(newerTS)","payload":{"rate_limits":{"plan_type":"plus","secondary":{"used_percent":35.0,"window_minutes":10080,"resets_at":\(newerReset)}}}}
+        """
+        codex.applyCodexRolloutOutput(newerLine, now: current.addingTimeInterval(60))
+        check(codex.codexWeeklyUsed == 35.0 && !codex.codexWindowClosed,
+              "newer rollout snapshot still updates Codex usage state")
     }
 }

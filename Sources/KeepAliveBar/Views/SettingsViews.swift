@@ -144,7 +144,7 @@ struct ControlSections: View {
             if s.claudeSource == .local, s.lastFireFailed, !s.lastFireResult.isEmpty {
                 Text(s.lastFireResult).font(.caption2).foregroundStyle(.red)
             }
-            if s.codexLastFireFailed, !s.codexLastFireResult.isEmpty {
+            if s.codexAutoEnabled, !s.codexWeeklyBlocked, s.codexLastFireFailed, !s.codexLastFireResult.isEmpty {
                 Text(s.codexLastFireResult).font(.caption2).foregroundStyle(.red)
             }
             if s.antigravityAutoEnabled, s.antigravityLastFireFailed, !s.antigravityLastFireResult.isEmpty {

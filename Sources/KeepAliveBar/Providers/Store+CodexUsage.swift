@@ -79,7 +79,6 @@ extension Store {
     }
 
     func readCodexUsageRollout() async {
-        codexWindowClosed = false        // 本地日志区分不出"窗口关着"，一律当未知
         let env = baseEnv()
         // 每个文件取最后 3 条 rate_limits（足以越过尾部的 premium 空记录），最多凑 3 个有产出的文件。
         let cmd = "n=0; for f in $(ls -t \"$HOME\"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -12); do " +
@@ -87,7 +86,10 @@ extension Store {
                   "[ -n \"$out\" ] && { printf '%s\\n' \"$out\"; n=$((n+1)); }; " +
                   "[ $n -ge 3 ] && break; done"
         let r = await Task.detached { Shell.run("/bin/bash", ["-c", cmd], env: env) }.value
+        applyCodexRolloutOutput(r.out)
+    }
 
+    func applyCodexRolloutOutput(_ output: String, now: Date = Date()) {
         // 候选快照：解码 → 丢掉两个桶全空的（premium 空记录在这里被剔除）→ 按时间戳降序。
         // 降序排序让下面的“取最新”与 shell 的输出顺序解耦，文件/行顺序怎么变都不影响结果。
         struct Snap {
@@ -95,7 +97,7 @@ extension Store {
             let rl: CodexRollout.Payload.RL
             let buckets: [CodexRollout.Payload.RL.Bucket]
         }
-        let snaps: [Snap] = r.out.split(separator: "\n").compactMap { line in
+        let snaps: [Snap] = output.split(separator: "\n").compactMap { line in
             guard let data = line.data(using: .utf8), !data.isEmpty,
                   let roll = try? JSONDecoder().decode(CodexRollout.self, from: data),
                   let rl = roll.payload?.rate_limits else { return nil }
@@ -105,9 +107,16 @@ extension Store {
         }.sorted { $0.at > $1.at }
 
         guard let newest = snaps.first else {
-            codexAvailable = false
+            // 若内存里已有较新的实时快照（例如 wham/usage 瞬断回退），不因本地无 rollout 清空状态。
+            if codexSnapshotAt == nil { codexAvailable = false }
             return
         }
+        // 本地 rollout 比内存里的现有快照更旧（如 wham/usage 刚拿到周限 100%，瞬断后翻到几天前的旧会话）：
+        // 绝不用旧快照覆盖较新的内存状态，避免把 codexWeeklyBlocked 冲掉导致误触发保活。
+        if let existing = codexSnapshotAt, newest.at < existing {
+            return
+        }
+        codexWindowClosed = false        // 本地日志区分不出"窗口关着"，一律当未知
         codexAvailable = true
         codexPlan = newest.rl.plan_type
         codexSnapshotAt = newest.at
@@ -121,7 +130,7 @@ extension Store {
             }
             return nil
         }
-        let nowTS = Date().timeIntervalSince1970
+        let nowTS = now.timeIntervalSince1970
         let hasWindowInfo = snaps.contains { $0.buckets.contains { $0.window_minutes != nil } }
         let five: CodexRollout.Payload.RL.Bucket?
         let weekly: CodexRollout.Payload.RL.Bucket?
