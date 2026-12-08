@@ -11,7 +11,13 @@ final class Store: ObservableObject {
     let preferences: UserDefaults
     let monitoringEnabled: Bool
 
-    @Published private(set) var claudeSource: ClaudeSource
+    @Published private(set) var claudeSources: Set<ClaudeSource>
+    var claudeLocalEnabled: Bool { claudeSources.contains(.local) }
+    var claudeCageEnabled: Bool { claudeSources.contains(.cage) }
+    var claudeSource: ClaudeSource { claudeCageEnabled && !claudeLocalEnabled ? .cage : .local }
+    var claudeSourcesDescription: String {
+        ClaudeSource.allCases.filter { claudeSources.contains($0) }.map(\.rawValue).joined(separator: "+")
+    }
     let cage: CageServing
     var cageRefreshTask: Task<Bool, Never>?   // 正在进行的一轮 Cage 读取；结果为这一轮是否读了全部账号
     @Published var cageAccounts: [CageAccount] = []
@@ -35,28 +41,53 @@ final class Store: ObservableObject {
     var claudeGeneration = 0
 
     func selectClaudeSource(_ source: ClaudeSource) {
-        guard source != claudeSource else { return }
+        applyClaudeSources([source])
+    }
+
+    func setClaudeSource(_ source: ClaudeSource, enabled: Bool) {
+        var next = claudeSources
+        if enabled {
+            next.insert(source)
+        } else {
+            guard next.count > 1 else { return }
+            next.remove(source)
+        }
+        applyClaudeSources(next)
+    }
+
+    private func applyClaudeSources(_ next: Set<ClaudeSource>) {
+        guard !next.isEmpty, next != claudeSources else { return }
+        let hadLocal = claudeLocalEnabled
+        let hadCage = claudeCageEnabled
+        let hasLocal = next.contains(.local)
+        let hasCage = next.contains(.cage)
         claudeGeneration += 1
-        claudeSource = source
-        preferences.set(source.rawValue, forKey: "claudeSource")
+        claudeSources = next
+        let saved = ClaudeSource.allCases.filter { next.contains($0) }.map(\.rawValue)
+        preferences.set(saved, forKey: "claudeSources")
+        preferences.set(claudeSource.rawValue, forKey: "claudeSource")
         cancelRefreshRetry()
         refreshRetryFailures = 0
         lastCrossWaitLog.removeAll()
-        cagePolledAt = nil
-        cageUsageQuery = nil
-        cageRosterLoaded = false
-        cageAnchorsSettled = false
-        cageError = nil
-        cageErrors.removeAll()
-        cageUsage.removeAll()
-        cageWeeklyRecheckAt.removeAll()
-        cageLoginDeadlines.removeAll()
-        cageLoginNextCheck.removeAll()
-        cageAccounts.removeAll()
-        cageEnvironmentNotice = nil
-        lastUsageQuery = nil
+        if hadCage != hasCage {
+            cagePolledAt = nil
+            cageUsageQuery = nil
+            cageRosterLoaded = false
+            cageAnchorsSettled = false
+            cageError = nil
+            cageErrors.removeAll()
+            cageUsage.removeAll()
+            cageWeeklyRecheckAt.removeAll()
+            cageLoginDeadlines.removeAll()
+            cageLoginNextCheck.removeAll()
+            cageAccounts.removeAll()
+            cageEnvironmentNotice = nil
+        }
+        if hadLocal != hasLocal {
+            lastUsageQuery = nil
+        }
         guard monitoringEnabled else { return }
-        refreshLoginExpiryIfNeeded()
+        if hasLocal { refreshLoginExpiryIfNeeded() }
         Task { await refresh() }
     }
 
@@ -306,7 +337,13 @@ final class Store: ObservableObject {
 
     init(preferences: UserDefaults = .standard, monitoring: Bool = true, cage: CageServing = CageClient()) {
         self.cage = cage
-        self.claudeSource = ClaudeSource(rawValue: preferences.string(forKey: "claudeSource") ?? "") ?? .local
+        if let saved = preferences.stringArray(forKey: "claudeSources") {
+            let decoded = Set(saved.compactMap(ClaudeSource.init(rawValue:)))
+            self.claudeSources = decoded.isEmpty ? [.local] : decoded
+        } else {
+            let legacy = ClaudeSource(rawValue: preferences.string(forKey: "claudeSource") ?? "") ?? .local
+            self.claudeSources = [legacy]
+        }
         // 旧版把 Cage 缓存里表示“窗口未开始”的 resets_at=0 存成了 1970 年的窗口末尾，读入时丢弃。
         self.cageHistory = (preferences.data(forKey: "cageHistory").flatMap {
             try? JSONDecoder().decode([String: CageHistory].self, from: $0)
@@ -381,8 +418,8 @@ final class Store: ObservableObject {
         guard monitoring else { return } // 测试仅恢复状态，不启动网络、定时器或授权预热
         refreshLoginExpiryIfNeeded()
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        let needsBootstrap = claudeSource == .cage || windowEnd == nil
-        log("APP start (Claude=\(claudeSource.rawValue) claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) antigravityAuto=\(antigravityAutoEnabled) paused=\(paused)) — \(needsBootstrap ? "立即拉取" : "5 分钟后首次拉取")")
+        let needsBootstrap = claudeCageEnabled || (claudeLocalEnabled && windowEnd == nil)
+        log("APP start (Claude=\(claudeSourcesDescription) claudeAuto=\(claudeAutoEnabled) codexAuto=\(codexAutoEnabled) antigravityAuto=\(antigravityAutoEnabled) paused=\(paused)) — \(needsBootstrap ? "立即拉取" : "5 分钟后首次拉取")")
         if needsBootstrap {
             // 没有持久化时间（菜单栏会显示“–”）或 Cage：立即恢复状态。
             Task { await refresh() }

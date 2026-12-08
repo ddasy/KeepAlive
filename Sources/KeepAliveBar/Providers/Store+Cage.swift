@@ -1,6 +1,6 @@
 import Foundation
 
-enum ClaudeSource: String { case local, cage }
+enum ClaudeSource: String, CaseIterable, Hashable { case local, cage }
 
 // Persisted keepalive anchors of one Cage account. Same meaning as the local windowEnd /
 // lastAttempt / lastFire: windowEnd only moves to a future reset and stays put otherwise.
@@ -115,7 +115,7 @@ extension Store {
     }
 
     func cageCurrent(_ generation: Int) -> Bool {
-        claudeSource == .cage && claudeGeneration == generation && !paused
+        claudeCageEnabled && claudeGeneration == generation && !paused
     }
 
     // Every command that enters an account environment (usage, login status, send) goes through here.
@@ -193,7 +193,7 @@ extension Store {
     }
 
     func refreshCageAccounts(discoverOnly: Bool = false) async {
-        guard claudeSource == .cage, !paused else { return }
+        guard claudeCageEnabled, !paused else { return }
         let generation = claudeGeneration
         if let running = cageRefreshTask {
             // The running round covers this request when this is only a discovery, or when that round read
@@ -277,7 +277,7 @@ extension Store {
     // During startup or source changes the other providers need the first Cage anchors
     // before evaluating cross spacing. An unavailable Cage releases this gate.
     var awaitingCageAnchors: Bool {
-        claudeSource == .cage && claudeAutoEnabled && crossKeepaliveEnabled &&
+        claudeCageEnabled && claudeAutoEnabled && crossKeepaliveEnabled &&
             !cageAnchorsSettled && cageError == nil
     }
 

@@ -141,7 +141,7 @@ struct ControlSections: View {
                 Button("退出") { NSApp.terminate(nil) }
             }
 
-            if s.claudeSource == .local, s.lastFireFailed, !s.lastFireResult.isEmpty {
+            if s.claudeLocalEnabled, s.lastFireFailed, !s.lastFireResult.isEmpty {
                 Text(s.lastFireResult).font(.caption2).foregroundStyle(.red)
             }
             if s.codexAutoEnabled, !s.codexWeeklyBlocked, s.codexLastFireFailed, !s.codexLastFireResult.isEmpty {
@@ -150,7 +150,7 @@ struct ControlSections: View {
             if s.antigravityAutoEnabled, s.antigravityLastFireFailed, !s.antigravityLastFireResult.isEmpty {
                 Text(s.antigravityLastFireResult).font(.caption2).foregroundStyle(.red)
             }
-            if let e = s.lastError, s.claudeSource == .local || !e.hasPrefix("Claude") {
+            if let e = s.lastError, s.claudeLocalEnabled || !e.hasPrefix("Claude") {
                 Text(e).font(.caption2).foregroundStyle(.red)
             }
         }
@@ -289,6 +289,31 @@ struct AppSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            Text("Claude 来源").font(.headline)
+            VStack(spacing: 0) {
+                SettingsToggleRow(
+                    title: "本地配置",
+                    isOn: Binding(
+                        get: { s.claudeLocalEnabled },
+                        set: { s.setClaudeSource(.local, enabled: $0) }))
+                SettingsToggleRow(
+                    title: "Cage 配置",
+                    isOn: Binding(
+                        get: { s.claudeCageEnabled },
+                        set: { s.setClaudeSource(.cage, enabled: $0) }))
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.035))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            Text("可同时开启本地与 Cage 账号；至少保留一项。")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
             Text("时间显示").font(.headline)
             Picker("时区", selection: $s.timeZoneSelection) {
                 Text("跟随系统").tag(DisplayTimeZone.system)

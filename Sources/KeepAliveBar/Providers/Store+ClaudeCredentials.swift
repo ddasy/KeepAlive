@@ -11,7 +11,7 @@ extension Store {
     }
     func readCredential() async -> Credential {
         let unavailable = Credential(accessToken: nil, refreshToken: nil, scopes: [], expiresAtMs: nil, diag: "配置来源已切换")
-        guard claudeSource == .local else { return unavailable }
+        guard claudeLocalEnabled else { return unavailable }
         let generation = claudeGeneration
         let env = baseEnv(); let svc = keychainService
         let r = await Task.detached {
@@ -43,7 +43,7 @@ extension Store {
 
     // Local metadata only: remains available when monitoring is paused or the proxy is offline.
     func refreshLoginExpiryIfNeeded() {
-        guard claudeSource == .local, monitoringEnabled, !checkingLoginExpiry,
+        guard claudeLocalEnabled, monitoringEnabled, !checkingLoginExpiry,
               lastLoginExpiryCheck.map({ Date().timeIntervalSince($0) >= 300 }) ?? true else { return }
         checkingLoginExpiry = true
         lastLoginExpiryCheck = Date()
@@ -131,7 +131,7 @@ extension Store {
     //   所以：有 claude 进程时绝不走这里；调用前再查一次进程、再读一次钥匙串，把竞态窗口压到最小。
     @discardableResult
     func refreshOAuthToken(_ cred: Credential) async -> Bool {
-        if claudeSource != .local || busyRefreshingToken { return false }
+        if !claudeLocalEnabled || busyRefreshingToken { return false }
         busyRefreshingToken = true
         defer { busyRefreshingToken = false }
         // 发起前最后确认：期间若有 claude 起来，交给它换。

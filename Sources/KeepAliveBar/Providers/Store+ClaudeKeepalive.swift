@@ -2,7 +2,7 @@ import Foundation
 
 extension Store {
     func fire() async {
-        guard claudeSource == .local, claudeAutoEnabled, !paused, !busyFiring, !codexActing, !antigravityActing,
+        guard claudeLocalEnabled, claudeAutoEnabled, !paused, !busyFiring, !codexActing, !antigravityActing,
               !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return }
         busyFiring = true
         defer { busyFiring = false }

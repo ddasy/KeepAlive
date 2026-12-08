@@ -38,7 +38,13 @@ extension Store {
     var keepaliveMembers: [CrossParticipant] {
         var members: [CrossParticipant] = []
         if claudeAutoEnabled {
-            if claudeSource == .cage {
+            if claudeLocalEnabled {
+                let title = claudeCageEnabled ? "Claude 本地" : AIKind.claude.title
+                members.append(.init(id: .provider(.claude), title: title, dueEnd: windowEnd,
+                                     anchor: windowEnd, lastFire: lastFire, lastAttempt: lastAttempt,
+                                     isDue: claudeLocalIsDue, weeklyBlocked: claudeLocalWeeklyBlocked))
+            }
+            if claudeCageEnabled {
                 for row in readyCageAccounts {
                     let history = cageHistory[row.id]
                     let title = row.number.map { String(format: "Claude #%02d", $0) } ?? row.title
@@ -47,10 +53,6 @@ extension Store {
                                          lastFire: history?.lastFire, lastAttempt: history?.lastAttempt,
                                          isDue: cageIsDue(row.id), weeklyBlocked: cageWeeklyBlocked(row.id)))
                 }
-            } else {
-                members.append(.init(id: .provider(.claude), title: AIKind.claude.title, dueEnd: windowEnd,
-                                     anchor: windowEnd, lastFire: lastFire, lastAttempt: lastAttempt,
-                                     isDue: claudeIsDue, weeklyBlocked: claudeWeeklyBlocked))
             }
         }
         if codexAutoEnabled {
@@ -80,9 +82,11 @@ extension Store {
         CrossKeepalivePolicy.minutes(crossIntervalMinutes, participants: crossSpacingParticipants)
     }
 
+    var claudeLocalIsDue: Bool {
+        windowEnd.map { Date().timeIntervalSince($0) >= bufferSec } ?? (lastRefresh != nil && fiveReset == nil)
+    }
     var claudeIsDue: Bool {
-        if claudeSource == .cage { return cageCandidate != nil }
-        return windowEnd.map { Date().timeIntervalSince($0) >= bufferSec } ?? (lastRefresh != nil && fiveReset == nil)
+        (claudeLocalEnabled && claudeLocalIsDue) || (claudeCageEnabled && cageCandidate != nil)
     }
     var codexIsDue: Bool {
         codexWindowClosed || (codexPrimaryReset.map { Date().timeIntervalSince($0) >= codexBufferSec } ?? false)
@@ -96,8 +100,11 @@ extension Store {
     }
 
     private func crossID(_ kind: AIKind, cageAccount: CageAccount?) -> CrossParticipant.ID? {
-        if kind == .claude && claudeSource == .cage {
-            return (cageAccount ?? cageCandidate).map { .cage($0.id) }
+        if kind == .claude {
+            if let cageAccount { return .cage(cageAccount.id) }
+            if !claudeLocalEnabled && claudeCageEnabled {
+                return cageCandidate.map { .cage($0.id) }
+            }
         }
         return .provider(kind)
     }
@@ -173,12 +180,9 @@ extension Store {
     // Cage：暂保持原规则，只在交叉保活生效时每 5 分钟完整刷新全部账号。
     var claudeUsagePollEnabled: Bool {
         guard !paused else { return false }
-        switch claudeSource {
         // 429 同样会排一个退避重试，所以只看有没有待执行的重试；不另看 usageRateLimited，
         // 免得某次 429 后没排上重试（例如恰好暂停）时定时查询永远停住。
-        case .local: return refreshRetryTask == nil
-        case .cage: return crossActive
-        }
+        return (claudeLocalEnabled && refreshRetryTask == nil) || (claudeCageEnabled && crossActive)
     }
 
     // 交叉保活生效时，Codex / Antigravity 续窗要等正在进行的 Claude 定时查询读完真值再排间隔；
@@ -199,13 +203,15 @@ extension Store {
         // 也让保活和交叉保活识别用户自行开启的新窗口。
         // 本地凭据：有保活正在进行（含到点确认时它自己的查询）就先不查，免得两次查询并发、在 token 临近过期时误报需要重新登录。
         // Cage 暂保持原规则，不受此限（Cage 命令本身全局串行）。
-        if claudeUsagePollEnabled, !periodicRefreshing, claudeSource == .cage || !anyKeepaliveActing,
+        let pollLocal = claudeLocalEnabled && refreshRetryTask == nil && !anyKeepaliveActing
+        let pollCage = claudeCageEnabled && crossActive
+        if claudeUsagePollEnabled, !periodicRefreshing, pollLocal || pollCage,
            periodicRefreshDue(at: now) {
             periodicRefreshing = true
             lastFullRefresh = now
-            let source = claudeSource
             Task {
-                if source == .local { await refreshClaudeUsage() } else { await refresh() }
+                if pollLocal { await refreshClaudeUsage() }
+                if pollCage { await refreshCageAccounts() }
                 periodicRefreshing = false
                 maybeAct()
                 maybeActCodex()
@@ -216,7 +222,7 @@ extension Store {
         if monitoringEnabled {
             refreshAntigravityUsage(minInterval: antigravityAutoEnabled ? antigravityKeepalivePollSec : antigravityPollIntervalSec)
         }
-        if claudeSource == .cage, !periodicRefreshing, !cageLoading, !acting,
+        if claudeCageEnabled, !periodicRefreshing, !cageLoading, !acting,
            cagePolledAt.map({ now.timeIntervalSince($0) >= 60 }) ?? true {
             Task { await refreshCageAccounts(discoverOnly: true) }
         }
@@ -254,18 +260,21 @@ extension Store {
         guard let r = reset else { return true }
         return r.timeIntervalSince(now) > 0
     }
+    var claudeLocalWeeklyBlocked: Bool { Store.weeklyBlocked(sevenPct, sevenReset, now) }
     var claudeWeeklyBlocked: Bool {
-        if claudeSource == .local { return Store.weeklyBlocked(sevenPct, sevenReset, now) }
-        return !readyCageAccounts.isEmpty && readyCageAccounts.allSatisfy { cageWeeklyBlocked($0.id) }
+        if claudeLocalEnabled && !claudeCageEnabled { return claudeLocalWeeklyBlocked }
+        let cageBlocked = !readyCageAccounts.isEmpty && readyCageAccounts.allSatisfy { cageWeeklyBlocked($0.id) }
+        if !claudeLocalEnabled { return cageBlocked }
+        return claudeLocalWeeklyBlocked && cageBlocked
     }
     var codexWeeklyBlocked: Bool { Store.weeklyBlocked(codexWeeklyUsed, codexWeeklyReset, now) }
 
     // 接口查询成功但没有活动 5h 窗口、且本地也没有可恢复的 windowEnd：
     // 用一条 Haiku 消息激活窗口。lastAttempt/lastFire 防止接口数据传播延迟造成重复发送。
     func maybeBootstrapMissingWindow() {
-        guard claudeSource == .local, claudeAutoEnabled, !paused, windowEnd == nil, !anyKeepaliveActing else { return }
+        guard claudeLocalEnabled, claudeAutoEnabled, !paused, windowEnd == nil, !anyKeepaliveActing else { return }
         guard !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return }
-        if claudeWeeklyBlocked {
+        if claudeLocalWeeklyBlocked {
             log("BOOTSTRAP skip: Claude 周限 \(pctStr(sevenPct)) 已用尽（重置 \(fmt(sevenReset))）")
             return
         }
@@ -280,19 +289,25 @@ extension Store {
     // 用粘滞的 windowEnd 而非原始 fiveReset：即使接口在过期后把 resets_at 变 null / 未来，
     // windowEnd 仍指向旧窗口末尾（已过去）→ 能持续触发续窗与退避重试，不会像旧代码那样卡死。
     func maybeAct() {
-        if claudeSource == .cage { maybeActCage(); return }
-        guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !periodicRefreshing else { return }
+        if claudeLocalEnabled, maybeActLocal() { return }
+        if claudeCageEnabled { maybeActCage() }
+    }
+
+    private func maybeActLocal() -> Bool {
+        guard claudeAutoEnabled, !paused, !anyKeepaliveActing, !periodicRefreshing else { return false }
         let now = Date()
         // 距上次“尝试”不足 retryIntervalSec 则不动（失败/未续窗时按此退避重试）
-        if let la = lastAttempt, now.timeIntervalSince(la) < retryIntervalSec { return }
-        guard let end = windowEnd else { return }   // 还没追踪任何活动窗口 → 不动
+        if let la = lastAttempt, now.timeIntervalSince(la) < retryIntervalSec { return false }
+        guard let end = windowEnd else { return false }   // 还没追踪任何活动窗口 → 不动
         // 周限已满：不必每 3 分钟联网撞一次墙，按 claudeWeeklyRecheckAt 稀疏复查（见 handleWindowClosed）
-        if claudeWeeklyBlocked, let until = claudeWeeklyRecheckAt, now < until { return }
+        if claudeLocalWeeklyBlocked, let until = claudeWeeklyRecheckAt, now < until { return false }
         if now.timeIntervalSince(end) >= bufferSec { // 本地倒计时已过窗口末尾 → 该确认并续窗
-            guard !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return }
+            guard !crossYieldsPriority(.claude), crossAllowsFire(.claude) else { return false }
             log("maybeAct → handleWindowClosed (windowEnd=\(fmt(end)) 已过 \(Int(now.timeIntervalSince(end)))s)")
             Task { await handleWindowClosed() }
+            return true
         }
+        return false
     }
 
     // 到点了：先联网确认最新状态，再决定是否续窗。
@@ -300,7 +315,7 @@ extension Store {
     // 这只可能是用户自己开了新窗、或我们上次 fire 已成功。此时无需再发。
     // 否则 windowEnd 仍是过去（旧窗口已关且没新窗口）→ 续窗。这样不依赖 is_active，也不会误判活动期。
     func handleWindowClosed() async {
-        guard claudeSource == .local else { return }
+        guard claudeLocalEnabled else { return }
         let generation = claudeGeneration
         guard claudeAutoEnabled, !paused, !anyKeepaliveActing else { return }
         acting = true
@@ -318,7 +333,7 @@ extension Store {
             return                                     // 已有活动新窗口（用户已开 / 上次 fire 已成功）
         }
         // 刚拿到最新周用量：满了就不发（发也发不出去），并把下次复查推远，等周重置时刻附近再来。
-        if claudeWeeklyBlocked {
+        if claudeLocalWeeklyBlocked {
             lastAttempt = Date()
             let capped = min(Date().addingTimeInterval(1800),
                              (sevenReset ?? .distantFuture).addingTimeInterval(60))

@@ -64,7 +64,10 @@ struct SnapshotView: View {
 
     var freshness: String {
         if s.paused { return "已暂停 · 快照" }
-        let sample = s.claudeSource == .cage ? s.cageLastRefresh : s.lastRefresh
+        let sample = [
+            s.claudeLocalEnabled ? s.lastRefresh : nil,
+            s.claudeCageEnabled ? s.cageLastRefresh : nil
+        ].compactMap { $0 }.min()
         guard let r = sample else { return "暂无数据 · 快照" }
         return "数据截至 \(s.localHM(r)) · 快照"
     }

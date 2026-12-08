@@ -386,5 +386,42 @@ extension TestSuite {
         check(s.awaitingCageAnchors && s.anyKeepaliveActing, "other providers wait for the first Cage readings")
         await s.refreshCageAccounts()
         check(!s.awaitingCageAnchors, "the first Cage readings release the other providers")
+
+        // 本地配置与 Cage 配置共存（多选）。
+        s.setClaudeSource(.local, enabled: true)
+        check(s.claudeLocalEnabled && s.claudeCageEnabled && s.claudeSources == [.local, .cage],
+              "local and Cage Claude sources can be enabled together")
+        let dualRestored = Store(preferences: defaults, monitoring: false, cage: cage)
+        check(dualRestored.claudeLocalEnabled && dualRestored.claudeCageEnabled,
+              "multi-source selection persists across restart")
+        // 至少保留一项：只剩 Cage 时无法关闭 Cage。
+        s.setClaudeSource(.local, enabled: false)
+        check(!s.claudeLocalEnabled && s.claudeCageEnabled, "can disable local while Cage remains enabled")
+        s.setClaudeSource(.cage, enabled: false)
+        check(s.claudeCageEnabled, "cannot disable the last remaining Claude source")
+        s.setClaudeSource(.local, enabled: true)
+        await s.refreshCageAccounts()
+        // 双开时本地与 Cage 账号同时参与交叉保活，且各自周限独立。
+        s.claudeAutoEnabled = true
+        s.codexAutoEnabled = false
+        s.antigravityAutoEnabled = false
+        s.crossKeepaliveEnabled = true
+        s.sevenPct = 20
+        s.sevenReset = future
+        s.fivePct = 77
+        s.fiveReset = now.addingTimeInterval(1800)   // 本地比 Cage #01 更早到期
+        s.windowEnd = now.addingTimeInterval(1800)
+        cage.usages["a"] = TestCage.usage(end: now.addingTimeInterval(7200), five: 10)
+        await s.refreshCageUsage(a, generation: s.claudeGeneration)
+        check(s.crossParticipants.map(\.id) == [.provider(.claude), .cage("a")],
+              "both local Claude and Cage accounts participate in cross keepalive together")
+        check(s.menuUsagePercent == 77, "dual mode menu bar picks the earliest non-blocked Claude account (local)")
+        // 本地周限满时，菜单栏自动切换到未满的 Cage 账号，且仅本地退出交叉保活。
+        s.sevenPct = 100
+        s.sevenReset = future
+        check(s.claudeLocalWeeklyBlocked && !s.claudeWeeklyBlocked && !s.weeklyFull(.claude),
+              "local weekly block alone does not mark Claude globally blocked when Cage has quota")
+        check(s.menuUsagePercent == 10, "dual mode menu bar switches representative to non-blocked Cage account")
+        check(s.crossParticipants.map(\.id) == [.cage("a")], "weekly-blocked local leaves cross keepalive while Cage stays")
     }
 }

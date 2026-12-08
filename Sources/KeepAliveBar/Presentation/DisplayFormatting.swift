@@ -54,7 +54,7 @@ extension Store {
         let text: String, reset: Date?
         switch kind {
         case .claude:
-            if claudeSource == .cage { return "" }
+            if !claudeLocalEnabled { return "" }
             text = lastFireResult; reset = lastFireResultReset
         case .codex: text = codexLastFireResult; reset = codexLastFireResultReset
         case .antigravity: text = antigravityLastFireResult; reset = antigravityLastFireResultReset
@@ -64,7 +64,12 @@ extension Store {
 
     func lastFireDate(_ kind: AIKind) -> Date? {
         switch kind {
-        case .claude: return claudeSource == .cage ? cageAccounts.compactMap { cageHistory[$0.id]?.lastFire }.max() : lastFire
+        case .claude:
+            let dates = [
+                claudeLocalEnabled ? lastFire : nil,
+                claudeCageEnabled ? cageAccounts.compactMap { cageHistory[$0.id]?.lastFire }.max() : nil
+            ].compactMap { $0 }
+            return dates.max()
         case .codex: return codexLastFire
         case .antigravity: return antigravityLastFire
         }

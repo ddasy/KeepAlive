@@ -18,7 +18,7 @@ struct UsageSections: View {
                 if kind != order.first { Divider() }
                 VStack(alignment: .leading, spacing: 12) {
                     sectionHeader(kind, order: order)
-                    if s.claudeSource == .local { loginExpiryReminder(kind) }
+                    if s.claudeLocalEnabled { loginExpiryReminder(kind) }
                     switch kind {
                     case .codex:
                         codexRow("5 小时", s.codexPrimaryUsed, s.codexPrimaryReset, withDate: false, closed: s.codexWindowClosed,
@@ -26,22 +26,11 @@ struct UsageSections: View {
                                  pending: s.codexPendingKeepalive)
                         codexRow("周限", s.codexWeeklyUsed, s.codexWeeklyReset, withDate: true)
                     case .claude:
-                        if allowsReordering {
-                            Picker("Claude 配置来源", selection: Binding(get: { s.claudeSource }, set: s.selectClaudeSource)) {
-                                Text("本地配置").tag(ClaudeSource.local)
-                                Text("Cage 配置").tag(ClaudeSource.cage)
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
+                        if s.claudeLocalEnabled {
+                            localClaudeRows
                         }
-                        if s.claudeSource == .cage {
+                        if s.claudeCageEnabled {
                             cageRows
-                        } else {
-                            usageRow("5小时", s.fivePct, s.fiveReset, weeklyFull: s.claudeWeeklyBlocked, weeklyReset: s.sevenReset,
-                                     pending: s.claudePendingKeepalive)
-                            usageRow("周限", s.sevenPct, s.sevenReset, weekly: true)
-                            if s.opusPct != nil { usageRow("周 · Opus", s.opusPct, s.opusReset, weekly: true) }
-                            if s.sonnetPct != nil { usageRow("周 · Sonnet", s.sonnetPct, s.sonnetReset, weekly: true) }
                         }
                     case .antigravity:
                         AntigravityRows()
@@ -51,6 +40,28 @@ struct UsageSections: View {
         }
         .onDisappear { selectedKind = nil }
         .onChange(of: s.automaticSorting) { _ in selectedKind = nil }
+    }
+
+    @ViewBuilder private var localClaudeRows: some View {
+        VStack(alignment: .leading, spacing: s.claudeCageEnabled ? 5 : 12) {
+            if s.claudeCageEnabled {
+                HStack {
+                    Text("本地配置").font(.subheadline.bold()).lineLimit(1)
+                    Spacer()
+                    if let deadline = s.claudeLoginExpiresAt {
+                        Text("登录到期 \(s.localMDHM(deadline))")
+                            .font(.caption2)
+                            .foregroundStyle(deadline <= s.now ? Color.red : (LoginExpiry.needsReminder(deadline, now: s.now) ? Color.orange : Color.secondary))
+                            .fixedSize()
+                    }
+                }
+            }
+            usageRow("5 小时", s.fivePct, s.fiveReset, weeklyFull: s.claudeLocalWeeklyBlocked, weeklyReset: s.sevenReset,
+                     pending: s.claudePendingKeepalive)
+            usageRow("周限", s.sevenPct, s.sevenReset, weekly: true)
+            if s.opusPct != nil { usageRow("周 · Opus", s.opusPct, s.opusReset, weekly: true) }
+            if s.sonnetPct != nil { usageRow("周 · Sonnet", s.sonnetPct, s.sonnetReset, weekly: true) }
+        }
     }
 
     @ViewBuilder private var cageRows: some View {
@@ -104,12 +115,14 @@ struct UsageSections: View {
     private func headerDetail(_ kind: AIKind) -> some View {
         switch kind {
         case .claude:
-            if s.claudeSource == .cage {
+            if s.claudeLocalEnabled && s.claudeCageEnabled {
+                Text("本地 + Cage · \(s.cageAccounts.count) 个账号").font(.caption2).foregroundStyle(.secondary)
+            } else if s.claudeCageEnabled {
                 Text("Cage · \(s.cageAccounts.count) 个账号").font(.caption2).foregroundStyle(.secondary)
             } else if let deadline = s.claudeLoginExpiresAt {
                 Text("登录到期 \(s.localMDHM(deadline))")
                     .font(.caption2)
-                    .foregroundStyle(deadline <= s.now ? Color.red : (s.loginExpiryWarning ? Color.orange : Color.secondary))
+                    .foregroundStyle(deadline <= s.now ? Color.red : (LoginExpiry.needsReminder(deadline, now: s.now) ? Color.orange : Color.secondary))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                     .help("登录到期：\(s.formattedTime(deadline, format: "yyyy-MM-dd HH:mm"))")
@@ -123,10 +136,11 @@ struct UsageSections: View {
 
     @ViewBuilder
     private func loginExpiryReminder(_ kind: AIKind) -> some View {
-        if kind == .claude, !isReordering(kind), let deadline = s.claudeLoginExpiresAt, s.loginExpiryWarning {
+        if kind == .claude, !isReordering(kind), let deadline = s.claudeLoginExpiresAt,
+           LoginExpiry.needsReminder(deadline, now: s.now) {
             Text(deadline <= s.now
-                 ? "⚠︎ 登录续期截止时间已过，请在 Claude Code 执行 /login"
-                 : "⚠︎ 剩余 \(Store.dhm(deadline.timeIntervalSince(s.now)))，请在到期前执行 /login")
+                 ? "⚠︎ \(s.claudeCageEnabled ? "本地" : "")登录续期截止时间已过，请在 Claude Code 执行 /login"
+                 : "⚠︎ \(s.claudeCageEnabled ? "本地" : "")剩余 \(Store.dhm(deadline.timeIntervalSince(s.now)))，请在到期前执行 /login")
                 .font(.caption2)
                 .foregroundStyle(deadline <= s.now ? Color.red : Color.orange)
                 .fixedSize(horizontal: false, vertical: true)

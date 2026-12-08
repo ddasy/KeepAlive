@@ -29,9 +29,44 @@ extension Store {
     var displayedFirst: AIKind { displayedOrder.first ?? .claude }
     var displayedCodexFirst: Bool { displayedFirst == .codex }
 
+    // 代表 Claude 显示在菜单栏与自动排序中的账号：
+    // 单选时沿用原规则；双开时从「本地 + 就绪 Cage 账号」里优先选周限未用尽且 5h 最早到期的一个。
+    enum ClaudeDisplayRepresentative {
+        case local
+        case cage(CageAccount)
+    }
+
+    var claudeDisplayRepresentative: ClaudeDisplayRepresentative? {
+        if claudeLocalEnabled && !claudeCageEnabled { return .local }
+        if !claudeLocalEnabled && claudeCageEnabled { return cageDisplayAccount.map(ClaudeDisplayRepresentative.cage) }
+        struct Candidate {
+            let rep: ClaudeDisplayRepresentative
+            let blocked: Bool
+            let end: Date
+            let rank: Int
+        }
+        var list: [Candidate] = [
+            Candidate(rep: .local, blocked: claudeLocalWeeklyBlocked,
+                      end: (fiveReset ?? windowEnd) ?? .distantFuture, rank: 0)
+        ]
+        for row in readyCageAccounts {
+            let end = cageUsage[row.id]?.fiveReset ?? cageWindowEnd(row.id) ?? .distantFuture
+            list.append(Candidate(rep: .cage(row), blocked: cageWeeklyBlocked(row.id),
+                                  end: end, rank: (row.number ?? 0) + 1))
+        }
+        let pool = list.filter { !$0.blocked }
+        let target = pool.isEmpty ? list : pool
+        return target.min { ($0.end, $0.rank) < ($1.end, $1.rank) }?.rep ?? .local
+    }
+
     private func orderEnd(_ kind: AIKind) -> Date? {
         switch kind {
-        case .claude: return claudeSource == .cage ? cageDisplayOrderEnd : (fiveReset ?? windowEnd)
+        case .claude:
+            switch claudeDisplayRepresentative {
+            case .local: return fiveReset ?? windowEnd
+            case .cage(let row): return cageUsage[row.id]?.fiveReset ?? cageWindowEnd(row.id)
+            case nil: return nil
+            }
         case .codex: return codexWindowClosed ? nil : codexPrimaryReset
         case .antigravity: return antigravityWindowEnd
         }
@@ -41,12 +76,15 @@ extension Store {
     // 只用于显示（卡片、悬停快照、菜单栏填充、自动排序），保活判断仍使用原始数据。
     nonisolated static func fiveHourShown(_ used: Double?, weeklyFull: Bool) -> Double? { weeklyFull ? 100 : used }
 
-    // 该 AI 在显示上是否按“周限已用尽”处理。Cage 跟随代表 Claude 显示的账号。
+    // 该 AI 在显示上是否按“周限已用尽”处理。跟随代表 Claude 显示的账号。
     func weeklyFull(_ kind: AIKind) -> Bool {
         switch kind {
         case .claude:
-            if claudeSource == .cage { return cageDisplayAccount.map { cageWeeklyBlocked($0.id) } ?? false }
-            return claudeWeeklyBlocked
+            switch claudeDisplayRepresentative {
+            case .local: return claudeLocalWeeklyBlocked
+            case .cage(let row): return cageWeeklyBlocked(row.id)
+            case nil: return false
+            }
         case .codex: return codexWeeklyBlocked
         case .antigravity: return antigravityWeeklyBlocked
         }
@@ -108,7 +146,12 @@ extension Store {
     private func orderUsed(_ kind: AIKind) -> Double? {
         let used: Double?
         switch kind {
-        case .claude: used = claudeSource == .cage ? cageDisplayUsed : fivePct
+        case .claude:
+            switch claudeDisplayRepresentative {
+            case .local: used = fivePct
+            case .cage(let row): used = cageUsage[row.id]?.fivePct
+            case nil: used = nil
+            }
         case .codex: used = codexWindowClosed ? 0 : codexPrimaryUsed
         case .antigravity: used = antigravityFiveHourUsed
         }
@@ -172,8 +215,10 @@ extension Store {
     // 返回 "" 表示隐藏下行倒计时（时钟仍显示）；暂停态仍保留 ⏸——它是运行状态而非刷新时间，
     // 否则关掉保活后菜单栏毫无痕迹，容易忘了自己按过暂停。
     var loginExpiryWarning: Bool {
-        let expiry = claudeSource == .cage ? cageLoginDeadlines.values.min() : claudeLoginExpiresAt
-        return LoginExpiry.needsReminder(expiry, now: now)
+        var deadlines: [Date] = []
+        if claudeLocalEnabled, let d = claudeLoginExpiresAt { deadlines.append(d) }
+        if claudeCageEnabled { deadlines.append(contentsOf: cageLoginDeadlines.values) }
+        return LoginExpiry.needsReminder(deadlines.min(), now: now)
     }
 
     var menuTitle: String {
@@ -201,13 +246,30 @@ extension Store {
         if paused { return "⏸" }
         if hideCountdown { return "" }
         let kind = displayedFirst
-        if let until = crossWaitUntil(kind), isDue(kind) {
+        if kind == .claude {
+            switch claudeDisplayRepresentative {
+            case .local:
+                if let until = crossWaitUntil(.claude), claudeLocalIsDue {
+                    return "↔ " + Store.hhmm(until.timeIntervalSince(now))
+                }
+            case .cage(let row):
+                if let until = crossWaitUntil(.claude, cageAccount: row), cageIsDue(row.id) {
+                    return "↔ " + Store.hhmm(until.timeIntervalSince(now))
+                }
+            case nil:
+                break
+            }
+        } else if let until = crossWaitUntil(kind), isDue(kind) {
             return "↔ " + Store.hhmm(until.timeIntervalSince(now))
         }
         let end: Date?
         switch kind {
         case .claude:
-            end = claudeSource == .cage ? cageDisplayWindowEnd : windowEnd
+            switch claudeDisplayRepresentative {
+            case .local: end = windowEnd
+            case .cage(let row): end = cageWindowEnd(row.id)
+            case nil: end = nil
+            }
         case .codex:
             if codexWindowClosed { return "now" }
             end = codexPrimaryReset
