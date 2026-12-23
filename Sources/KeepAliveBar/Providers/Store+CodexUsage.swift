@@ -56,11 +56,32 @@ extension Store {
               (pair.1 as? HTTPURLResponse)?.statusCode == 200,
               let u = try? JSONDecoder().decode(CodexWhamUsage.self, from: pair.0),
               let rl = u.rate_limit else { return false }
+        applyCodexWhamUsage(rl, plan: u.plan_type)
+        return true
+    }
 
+    // ⚠️ primary_window/secondary_window 槽位并不固定对应 5h/周：Pro 套餐只有周窗口，
+    //    且放在 primary_window（实测 limit_window_seconds=604800、secondary_window=null）。
+    //    所以按 limit_window_seconds 归类：≤ 6h 是 5 小时窗口，≥ 1 天是周窗口。
+    //    没有 5h 窗口时，保活锚定的是周窗口：codexPrimary* 承载周窗口（见 codexHasFiveHour）。
+    func applyCodexWhamUsage(_ rl: CodexWhamUsage.RateLimit, plan: String?, now: Date = Date()) {
         codexAvailable = true
-        codexPlan = u.plan_type
-        codexSnapshotAt = Date()
-        if let p = rl.primary_window, let after = p.reset_after_seconds, let win = p.limit_window_seconds {
+        codexPlan = plan
+        codexSnapshotAt = now
+        let windows = [rl.primary_window, rl.secondary_window].compactMap { $0 }
+        let five = windows.first { ($0.limit_window_seconds ?? .infinity) <= 6 * 3600 }
+        let weekly = windows.first { ($0.limit_window_seconds ?? 0) >= 86400 }
+        let hasFive: Bool
+        if five != nil { hasFive = true }
+        else if weekly != nil { hasFive = false }
+        else { hasFive = codexHasFiveHour }       // 结构不认识 → 保持上次判定
+        if hasFive != codexHasFiveHour {
+            log("CODEX 套餐窗口：\(hasFive ? "有 5 小时窗口" : "只有周窗口 → 保活改为锚定周窗口")（plan=\(plan ?? "nil")）")
+            codexHasFiveHour = hasFive
+        }
+        // 保活锚定的窗口：有 5h 用 5h，否则用周窗口。
+        let anchor = hasFive ? five : weekly
+        if let p = anchor, let after = p.reset_after_seconds, let win = p.limit_window_seconds {
             let anchored = after < win - 5
             if codexWindowClosed == anchored {   // 状态翻转才记一条：窗口开/关是稀有事件，值得留痕
                 log("CODEX window \(anchored ? "OPEN" : "CLOSED") (via wham/usage, reset_after=\(Int(after))s/\(Int(win))s)")
@@ -73,9 +94,14 @@ extension Store {
             codexPrimaryUsed = nil
             codexPrimaryReset = nil
         }
-        codexWeeklyUsed = rl.secondary_window?.used_percent
-        codexWeeklyReset = rl.secondary_window?.reset_at.map { Date(timeIntervalSince1970: $0) }
-        return true
+        if hasFive {
+            codexWeeklyUsed = weekly?.used_percent
+            codexWeeklyReset = weekly?.reset_at.map { Date(timeIntervalSince1970: $0) }
+        } else {
+            // 只有周窗口：周限行与保活窗口同源。空闲时 reset_at 是滚动值，不显示。
+            codexWeeklyUsed = codexPrimaryUsed
+            codexWeeklyReset = codexPrimaryReset
+        }
     }
 
     func readCodexUsageRollout() async {
@@ -142,6 +168,20 @@ extension Store {
         } else {
             // 老格式没有 window_minutes → 回退旧假设（primary=5h / secondary=周），且只看最新那条。
             five = newest.rl.primary; weekly = newest.rl.secondary
+        }
+        // 任何快照里出现过 5h 桶（含已过期的）→ 套餐确实有 5h 窗口。
+        // 反过来，“没看到 5h 桶”不足以判定没有（保活快照可能只带周窗口），交给 wham/usage 判定。
+        if hasWindowInfo, snaps.contains(where: { $0.buckets.contains { ($0.window_minutes ?? .infinity) <= 360 } }) {
+            if !codexHasFiveHour { log("CODEX 套餐窗口：rollout 出现 5 小时窗口 → 恢复 5 小时保活") }
+            codexHasFiveHour = true
+        }
+        if !codexHasFiveHour {
+            // 只有周窗口：保活锚定周窗口。周窗口已过期时 reset 留在过去 → 到期即保活。
+            codexPrimaryUsed = weekly?.used_percent
+            codexPrimaryReset = weekly?.resets_at.map { Date(timeIntervalSince1970: $0) }
+            codexWeeklyUsed = codexPrimaryUsed
+            codexWeeklyReset = codexPrimaryReset
+            return
         }
         // 5h 窗口：优先用快照里真正的 5h 窗口(通常只在有实际用量的会话里出现)；
         // 保活 Reply OK 的快照往往只带“周”窗口、没有 5h 窗口 → 用“上次 fire + 5h”估算 5h 重置，

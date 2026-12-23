@@ -120,13 +120,20 @@ final class Store: ObservableObject {
     @Published var codexPrimaryReset: Date? {
         didSet {
             // nil（空闲）不能抹掉上次已确认的周期，否则重启后会丢失交叉依据。
-            if let end = codexPrimaryReset, end > Date() {
+            // 只有周窗口的套餐不参与交叉保活，周重置时刻也不能冒充 5h 交叉依据。
+            if codexHasFiveHour, let end = codexPrimaryReset, end > Date() {
                 codexCrossWindowEnd = end
                 preferences.set(end.timeIntervalSince1970, forKey: "codexCrossWindowEnd")
             }
         }
     }
     var codexCrossWindowEnd: Date?
+    // 当前套餐有没有 5 小时窗口。Pro（$200）近期只有周窗口：这时 codexPrimaryUsed/Reset 承载的是
+    // **周窗口**（保活改为锚定周窗口），界面隐藏“5 小时”行、Codex 不参与交叉保活。
+    // 只由 wham/usage 或带 5h 桶的 rollout 判定并持久化；未知时按有 5h 处理（沿用旧行为）。
+    @Published var codexHasFiveHour = true {
+        didSet { if codexHasFiveHour != oldValue { preferences.set(codexHasFiveHour, forKey: "codexHasFiveHour") } }
+    }
     @Published var codexWeeklyUsed: Double?
     @Published var codexWeeklyReset: Date?
     @Published var codexSnapshotAt: Date?
@@ -378,6 +385,7 @@ final class Store: ObservableObject {
         if let t = preferences.object(forKey: "codexCrossWindowEnd") as? Double {
             self.codexCrossWindowEnd = Date(timeIntervalSince1970: t)
         }
+        self.codexHasFiveHour = (preferences.object(forKey: "codexHasFiveHour") as? Bool) ?? true
         self.paused = preferences.bool(forKey: "paused")   // 默认 false
         self.autoQueryOnOpen = (preferences.object(forKey: "autoQueryOnOpen") as? Bool) ?? true
         // 缺少配置才恢复原始的全部显示布局；已保存的空数组代表全部隐藏。

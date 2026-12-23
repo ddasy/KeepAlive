@@ -21,10 +21,16 @@ struct UsageSections: View {
                     if s.claudeLocalEnabled { loginExpiryReminder(kind) }
                     switch kind {
                     case .codex:
-                        codexRow("5 小时", s.codexPrimaryUsed, s.codexPrimaryReset, withDate: false, closed: s.codexWindowClosed,
-                                 weeklyFull: s.codexWeeklyBlocked, weeklyReset: s.codexWeeklyReset,
-                                 pending: s.codexPendingKeepalive)
-                        codexRow("周限", s.codexWeeklyUsed, s.codexWeeklyReset, withDate: true)
+                        if s.codexHasFiveHour {
+                            codexRow("5 小时", s.codexPrimaryUsed, s.codexPrimaryReset, withDate: false, closed: s.codexWindowClosed,
+                                     weeklyFull: s.codexWeeklyBlocked, weeklyReset: s.codexWeeklyReset,
+                                     pending: s.codexPendingKeepalive)
+                            codexRow("周限", s.codexWeeklyUsed, s.codexWeeklyReset, withDate: true)
+                        } else {
+                            // 套餐没有 5 小时窗口：只显示周限，保活状态挂在这一行上
+                            codexRow("周限", s.codexWeeklyUsed, s.codexWeeklyReset, withDate: true, closed: s.codexWindowClosed,
+                                     pending: s.codexWeeklyBlocked ? nil : s.codexPendingKeepalive)
+                        }
                     case .claude:
                         if s.claudeLocalEnabled {
                             localClaudeRows

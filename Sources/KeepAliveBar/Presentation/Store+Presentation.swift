@@ -284,6 +284,7 @@ extension Store {
 
     nonisolated static func hhmm(_ s: TimeInterval) -> String {
         let t = Int(max(0, s)); let h = t / 3600; let m = (t % 3600) / 60
+        if h >= 24 { return "\(h / 24)d\(String(format: "%02d", h % 24))h" }   // Codex 周窗口倒计时
         return h > 0 ? "\(h)h\(String(format: "%02d", m))m" : "\(m)m"
     }
 

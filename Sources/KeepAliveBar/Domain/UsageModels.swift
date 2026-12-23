@@ -41,8 +41,10 @@ struct CodexWhamUsage: Decodable {
             let reset_after_seconds: Double?
             let reset_at: Double?
         }
-        let primary_window: Window?     // 5 小时窗口
-        let secondary_window: Window?   // 周窗口
+        // ⚠️ 槽位不固定：通常 primary=5h、secondary=周；Pro 只有周窗口且放在 primary。
+        // 按 limit_window_seconds 归类，见 Store.applyCodexWhamUsage。
+        let primary_window: Window?
+        let secondary_window: Window?
     }
     let plan_type: String?
     let rate_limit: RateLimit?

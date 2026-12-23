@@ -32,7 +32,10 @@ struct CrossParticipant {
 extension Store {
     // 交叉保活只排列还能续窗的窗口：周限已用尽的一方（每个 Cage 账号单独判断）暂不计入参与数，
     // 也不作为其他方的等待参照；越过周重置时刻后自动重新加入。
-    var crossParticipants: [CrossParticipant] { keepaliveMembers.filter { !$0.weeklyBlocked } }
+    var crossParticipants: [CrossParticipant] {
+        // Codex 只有周窗口时和 5h 窗口没有可交错的关系 → 不参与交叉保活
+        keepaliveMembers.filter { !$0.weeklyBlocked && !($0.id == .provider(.codex) && !codexHasFiveHour) }
+    }
 
     // 开启了保活的全部窗口，含周限已用尽的一方。
     var keepaliveMembers: [CrossParticipant] {

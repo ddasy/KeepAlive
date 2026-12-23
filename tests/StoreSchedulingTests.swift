@@ -161,5 +161,50 @@ extension TestSuite {
         codex.applyCodexRolloutOutput(newerLine, now: current.addingTimeInterval(60))
         check(codex.codexWeeklyUsed == 35.0 && !codex.codexWindowClosed,
               "newer rollout snapshot still updates Codex usage state")
+
+        // Pro 套餐只有周窗口，且放在 primary_window：按窗口长度归类，保活锚定周窗口。
+        func wham(_ json: String) -> CodexWhamUsage.RateLimit {
+            try! JSONDecoder().decode(CodexWhamUsage.self, from: Data(json.utf8)).rate_limit!
+        }
+        let weekReset = current.addingTimeInterval(5 * 86400).timeIntervalSince1970
+        let pro = Store(preferences: defaults, monitoring: false)
+        pro.applyCodexWhamUsage(wham("""
+        {"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":29,"limit_window_seconds":604800,"reset_after_seconds":432000,"reset_at":\(weekReset)},"secondary_window":null}}
+        """), plan: "pro", now: current)
+        check(!pro.codexHasFiveHour, "weekly-only wham usage marks Codex as having no 5h window")
+        check(pro.codexWeeklyUsed == 29 && pro.codexWeeklyReset?.timeIntervalSince1970 == weekReset,
+              "weekly-only primary_window is shown as the weekly limit")
+        check(pro.codexPrimaryReset?.timeIntervalSince1970 == weekReset && !pro.codexWindowClosed,
+              "weekly-only keepalive anchors the weekly window")
+        check(defaults.object(forKey: "codexHasFiveHour") as? Bool == false, "codexHasFiveHour persists")
+
+        // 周窗口空闲（reset_after == 窗口长度）→ 窗口关着、该开火，不显示滚动的重置时间。
+        pro.applyCodexWhamUsage(wham("""
+        {"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":\(weekReset)}}}
+        """), plan: "pro", now: current)
+        check(pro.codexWindowClosed && pro.codexPrimaryReset == nil && pro.codexWeeklyReset == nil,
+              "idle weekly-only window is reported closed without a rolling reset")
+
+        // 离线回退：已知没有 5h 窗口时，不再用“上次保活 + 5h”伪造 5 小时倒计时。
+        pro.codexSnapshotAt = nil
+        pro.codexLastFire = current.addingTimeInterval(-3600)
+        let proTS = ISO8601DateFormatter().string(from: current)
+        pro.applyCodexRolloutOutput("""
+        {"timestamp":"\(proTS)","payload":{"rate_limits":{"plan_type":"pro","primary":{"used_percent":31.0,"window_minutes":10080,"resets_at":\(Int(weekReset))},"secondary":null}}}
+        """, now: current)
+        check(!pro.codexHasFiveHour && pro.codexWeeklyUsed == 31
+              && pro.codexPrimaryReset.map { Int($0.timeIntervalSince1970) } == Int(weekReset),
+              "weekly-only rollout keeps the weekly window instead of lastFire + 5h")
+
+        // 5h + 周的套餐：槽位顺序反过来也按窗口长度归类。
+        let plus = Store(preferences: defaults, monitoring: false)
+        let fiveReset = current.addingTimeInterval(3600).timeIntervalSince1970
+        plus.applyCodexWhamUsage(wham("""
+        {"rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_after_seconds":400000,"reset_at":\(weekReset)},"secondary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_after_seconds":3600,"reset_at":\(fiveReset)}}}
+        """), plan: "plus", now: current)
+        check(plus.codexHasFiveHour && plus.codexPrimaryUsed == 12 && plus.codexWeeklyUsed == 40
+              && plus.codexPrimaryReset?.timeIntervalSince1970 == fiveReset,
+              "5h and weekly windows are classified by length, not slot")
+        defaults.removeObject(forKey: "codexHasFiveHour")
     }
 }
